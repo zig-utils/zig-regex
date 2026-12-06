@@ -150,8 +150,19 @@ pub fn dotMatchLen(input: []const u8, pos: usize, flags: CompileFlags) ?usize {
     };
 
     if (!flags.dot_all and isEcmaLineTerminator(dec.codepoint)) return null;
-    if (!flags.unicode and dec.codepoint > 0xFFFF) return null;
-    return if (flags.unicode) ecmaCodePointLen(input, pos) orelse dec.len else dec.len;
+    const is_unicode = flags.unicode or flags.unicode_sets;
+    if (!is_unicode and dec.codepoint > 0xFFFF) return null;
+    if (is_unicode and dec.codepoint >= 0xD800 and dec.codepoint <= 0xDBFF) {
+        const next = pos + dec.len;
+        if (next < input.len) {
+            if (unicode.decodeUtf8Lenient(input[next..])) |second| {
+                if (second.codepoint >= 0xDC00 and second.codepoint <= 0xDFFF) {
+                    return @as(usize, dec.len) + second.len;
+                }
+            }
+        }
+    }
+    return dec.len;
 }
 
 /// Span in the source pattern (for error reporting)

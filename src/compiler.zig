@@ -260,6 +260,7 @@ pub const Compiler = struct {
     nfa: NFA,
     allocator: std.mem.Allocator,
     flags: common.CompileFlags,
+    has_captures: bool = true,
     next_loop: u32 = 0,
     /// Set by `initScopedModes`: case folding, `.` and the line anchors are
     /// compiled into the automaton from `modes`, the flags in force where
@@ -277,7 +278,7 @@ pub const Compiler = struct {
 
     pub fn initWithFlags(allocator: std.mem.Allocator, flags: common.CompileFlags) Compiler {
         var nfa = NFA.init(allocator);
-        if (flags.ecmascript) nfa.max_states = max_nfa_states;
+        nfa.max_states = max_nfa_states;
         return .{
             .nfa = nfa,
             .allocator = allocator,
@@ -316,6 +317,7 @@ pub const Compiler = struct {
 
     /// Compile an AST into an NFA
     pub fn compile(self: *Compiler, tree: *ast.AST) !*NFA {
+        self.has_captures = tree.capture_count > 0;
         const fragment = try self.compileNode(tree.root);
 
         // Set start state
@@ -435,8 +437,9 @@ pub const Compiler = struct {
             try self.nfa.getState(start).addTransition(Transition.any(accept));
             return Fragment{ .start = start, .accept = accept };
         }
-        const max: u21 = if (self.flags.unicode) 0x10FFFF else 0xFFFF;
-        if (self.flags.dot_all) {
+        const max: u21 = if (self.flags.unicode or self.flags.unicode_sets) 0x10FFFF else 0xFFFF;
+        const dot_all = if (self.scoped_modes) self.modes.s else self.flags.dot_all;
+        if (dot_all) {
             const ranges = [_]ast.Node.CpRange{.{ .lo = 0, .hi = max }};
             return self.compileCodepointRanges(&ranges);
         }
@@ -753,14 +756,25 @@ pub const Compiler = struct {
         // Build min required (mandatory) copies
         var current_frag = try self.compileNode(repeat.child);
 
+        const iter_captures: ?[]usize = if (min > 1 and self.flags.ecmascript and self.has_captures)
+            try self.captureIndicesIn(repeat.child)
+        else
+            null;
+        defer if (iter_captures) |caps| self.allocator.free(caps);
+
         var i: usize = 1;
         while (i < min) : (i += 1) {
             const next_frag = try self.compileNode(repeat.child);
             const accept_state = self.nfa.getState(current_frag.accept);
             // ECMAScript clears the atom's captures at every iteration, the
             // mandatory ones included (RepeatMatcher, 22.2.2.3.1).
-            if (self.flags.ecmascript) {
-                try self.addIterationTransition(accept_state, next_frag.start, repeat.child, null);
+            if (iter_captures) |caps| {
+                if (caps.len > 0) {
+                    const dup = try self.nfa.allocator.dupe(usize, caps);
+                    try accept_state.addTransition(Transition.epsilonClearing(next_frag.start, dup));
+                } else {
+                    try accept_state.addTransition(Transition.epsilon(next_frag.start));
+                }
             } else {
                 try accept_state.addTransition(Transition.epsilon(next_frag.start));
             }
@@ -865,7 +879,7 @@ pub const Compiler = struct {
     fn compileClassSet(self: *Compiler, set: *ast.Node.ClassSet) !Fragment {
         // Folding happens on the positive set before any complement (inside
         // toCodepointRanges), so negated classes stay correct under `i`.
-        const ranges = (try utf8_class.toCodepointRanges(self.allocator, set, self.flags.case_insensitive)) orelse
+        const ranges = (try utf8_class.toCodepointRanges(self.allocator, set, self.foldsCase())) orelse
             return RegexError.NotImplemented;
         defer self.allocator.free(ranges);
         return self.compileCodepointRanges(ranges);
@@ -962,6 +976,10 @@ pub const Compiler = struct {
     }
 
     fn addBranchTransition(self: *Compiler, state: *State, to: StateId, skipped: *ast.Node) !void {
+        if (!self.has_captures) {
+            try state.addTransition(Transition.epsilon(to));
+            return;
+        }
         const captures = try self.captureIndicesIn(skipped);
         if (captures.len == 0) {
             self.allocator.free(captures);

@@ -2952,10 +2952,10 @@ fn requiresBacktracking(root: *ast.Node, flags: common.CompileFlags, ordered_qua
             // Under `/iu`, ECMAScript word-boundary assertions treat characters
             // that canonicalize to ASCII word characters (U+017F, U+212A) as word
             // characters. The byte DFA only tracks ASCII word bytes.
-            .anchor => return flags.unicode and flags.case_insensitive and
+            .anchor => return (flags.unicode or flags.unicode_sets) and flags.case_insensitive and
                 (node.data.anchor == .word_boundary or node.data.anchor == .non_word_boundary),
 
-            .char_class => return flags.unicode and flags.case_insensitive and
+            .char_class => return (flags.unicode or flags.unicode_sets) and flags.case_insensitive and
                 isAsciiWordClass(node.data.char_class),
 
             // A positive `class_set` (`\s`, `/v` Unicode brackets) lowers to a
@@ -3026,7 +3026,7 @@ fn requiresBacktracking(root: *ast.Node, flags: common.CompileFlags, ordered_qua
             // ECMAScript Unicode mode, however, adjacent WTF-8 high/low surrogate
             // encodings form one code point and must be consumed atomically; the
             // backtracker's common.dotMatchLen path implements that rule.
-            .any => return flags.unicode,
+            .any => return flags.unicode or flags.unicode_sets,
 
             // These don't require backtracking
             .literal, .empty => return false,
