@@ -2189,3 +2189,58 @@ test "regression: replaceAll supports $10+ and ${N}, handles OOM cleanly, and co
         try std.testing.expectEqual(@as(usize, 1), try re.countMatchingLinesParallel(buf));
     }
 }
+
+test "regression: parser decimal escape overflow, /v OOB, nesting depth, in_class reset, and inline (?i:)" {
+    const allocator = std.testing.allocator;
+    const Flags = @import("regex").common.CompileFlags;
+    // Long decimal escape must not panic `[8]u8` or overflow usize.
+    {
+        var re = try Regex.compile(allocator, "\\812345678901234567890123456");
+        defer re.deinit();
+        try std.testing.expect(try re.isMatch("812345678901234567890123456"));
+    }
+    // Unterminated /v classes must return InvalidCharacterClass without OOB panic or leak.
+    for ([_][]const u8{ "[", "[^", "[[a", "[a&&", "[a--" }) |bad| {
+        try std.testing.expectError(RegexError.InvalidCharacterClass, Regex.compileWithFlags(allocator, bad, .{ .unicode_sets = true }));
+    }
+    // Deeply nested /v classes must hit NestingTooDeep instead of overflowing the stack.
+    {
+        var deep: [1040]u8 = undefined;
+        @memset(deep[0..520], '[');
+        @memset(deep[520..1040], ']');
+        try std.testing.expectError(RegexError.NestingTooDeep, Regex.compileWithFlags(allocator, &deep, .{ .unicode_sets = true }));
+    }
+    // Valid empty /v classes [] and [^].
+    {
+        var empty_cls = try Regex.compileWithFlags(allocator, "[]", .{ .unicode_sets = true });
+        defer empty_cls.deinit();
+        try std.testing.expect(!try empty_cls.isMatch("a"));
+
+        var neg_empty = try Regex.compileWithFlags(allocator, "[^]", .{ .unicode_sets = true });
+        defer neg_empty.deinit();
+        try std.testing.expect(try neg_empty.isMatch("a"));
+    }
+    // `(?x)` after `[\s]` must reset lexer.in_class so whitespace & comments stay ignored.
+    {
+        var re = try Regex.compile(allocator, "(?x)^[\\s] a$ # comment");
+        defer re.deinit();
+        try std.testing.expect(try re.isMatch(" a"));
+        try std.testing.expect(!try re.isMatch("  a # comment"));
+    }
+    // Inline (?i:) on non-ASCII UTF-8 and Unicode special folds.
+    {
+        var re = try Regex.compileWithFlags(allocator, "(?i:é)", Flags{});
+        defer re.deinit();
+        try std.testing.expect(try re.isMatch("É"));
+    }
+    {
+        var re = try Regex.compileWithFlags(allocator, "(?i:k)", Flags{ .unicode = true });
+        defer re.deinit();
+        try std.testing.expect(try re.isMatch("\u{212A}"));
+    }
+    // ECMAScript mode rejects (?x:) and (?U:).
+    try std.testing.expectError(RegexError.UnexpectedCharacter, Regex.compileWithFlags(allocator, "(?x:a)", .{ .ecmascript = true }));
+    try std.testing.expectError(RegexError.UnexpectedCharacter, Regex.compileWithFlags(allocator, "(?U:a+)", .{ .ecmascript = true }));
+    // [\p{RGI_Emoji}] rejected without /v.
+    try std.testing.expectError(RegexError.InvalidEscapeSequence, Regex.compileWithFlags(allocator, "[\\p{RGI_Emoji}]", .{ .unicode = true }));
+}

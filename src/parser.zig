@@ -189,7 +189,7 @@ pub const Lexer = struct {
                 while (self.peek()) |p| {
                     if (!std.ascii.isDigit(p)) break;
                     _ = self.advance();
-                    index = index * 10 + (p - '0');
+                    index = index *| 10 +| (p - '0');
                 }
                 var tok = self.makeToken(.backref, 0);
                 tok.index = index;
@@ -688,39 +688,23 @@ pub const Parser = struct {
         return ast.AST.init(self.allocator, root, self.capture_count);
     }
 
-    fn cloneNameSet(
-        self: *Parser,
-        src: *const std.StringHashMapUnmanaged(void),
-    ) !std.StringHashMapUnmanaged(void) {
-        var dst: std.StringHashMapUnmanaged(void) = .empty;
-        var it = src.iterator();
-        while (it.next()) |entry| {
-            try dst.put(self.allocator, entry.key_ptr.*, {});
-        }
-        return dst;
-    }
-
     fn validateDuplicateGroupNames(self: *Parser, root: *ast.Node) !void {
         var names: std.StringHashMapUnmanaged(void) = .empty;
         defer names.deinit(self.allocator);
-        try self.validateDuplicateGroupNamesBranch(root, &names);
+        var added: std.ArrayList([]const u8) = .empty;
+        defer added.deinit(self.allocator);
+        try self.validateDuplicateGroupNamesBranch(root, &names, &added);
     }
 
     /// Check `node` against the names already defined on its path. Each
-    /// alternative starts from its own copy of the names before it.
-    ///
-    /// The validators below walk sequences and alternations along their spine
-    /// instead of recursing into both children: a concatenation nests once per
-    /// element and an alternation once per branch, so recursing on both overflowed
-    /// the stack for a literal of about 20,000 bytes (#48). Recursion is left for
-    /// the element or branch itself, which is bounded by how deep the pattern
-    /// nests. Sequences are walked in source order, which the duplicate check
-    /// depends on.
+    /// alternative restores `names` via the shared `added` undo stack, avoiding
+    /// O(K * M) map cloning on wide alternations.
     fn validateDuplicateGroupNamesBranch(
         self: *Parser,
         root: *ast.Node,
         names: *std.StringHashMapUnmanaged(void),
-    ) !void {
+        added: *std.ArrayList([]const u8),
+    ) RegexError!void {
         var node = root;
         while (true) {
             switch (node.data) {
@@ -728,18 +712,17 @@ pub const Parser = struct {
                     if (group.name) |name| {
                         if (names.contains(name)) return self.fail(RegexError.DuplicateGroupName, .duplicate_group_specifier_name);
                         try names.put(self.allocator, name, {});
+                        try added.append(self.allocator, name);
                     }
                     node = group.child;
                 },
                 .concat => |concat| {
-                    try self.validateDuplicateGroupNamesBranch(concat.left, names);
+                    try self.validateDuplicateGroupNamesBranch(concat.left, names, added);
                     node = concat.right;
                 },
                 .alternation => |alt| {
-                    // An alternation only copies the names it is given, so a
-                    // nested alternation (the left spine) can take them as is.
-                    try self.validateAlternative(alt.right, names);
-                    if (alt.left.node_type != .alternation) return self.validateAlternative(alt.left, names);
+                    try self.validateAlternative(alt.right, names, added);
+                    if (alt.left.node_type != .alternation) return self.validateAlternative(alt.left, names, added);
                     node = alt.left;
                 },
                 .star, .plus, .optional => |quant| node = quant.child,
@@ -750,11 +733,21 @@ pub const Parser = struct {
         }
     }
 
-    /// `validateDuplicateGroupNamesBranch` on a copy of `names`.
-    fn validateAlternative(self: *Parser, node: *ast.Node, names: *const std.StringHashMapUnmanaged(void)) RegexError!void {
-        var branch_names = try self.cloneNameSet(names);
-        defer branch_names.deinit(self.allocator);
-        try self.validateDuplicateGroupNamesBranch(node, &branch_names);
+    /// Validate one alternative and roll back only the names added within it.
+    fn validateAlternative(
+        self: *Parser,
+        node: *ast.Node,
+        names: *std.StringHashMapUnmanaged(void),
+        added: *std.ArrayList([]const u8),
+    ) RegexError!void {
+        const mark = added.items.len;
+        defer {
+            while (added.items.len > mark) {
+                const name = added.pop() orelse unreachable;
+                _ = names.remove(name);
+            }
+        }
+        try self.validateDuplicateGroupNamesBranch(node, names, added);
     }
 
     /// The node a validator walks next after `node`, and the child it visits
@@ -1018,10 +1011,10 @@ pub const Parser = struct {
                     // Parse minimum with overflow protection
                     var min: usize = 0;
                     while (self.peek() == .literal and self.current_token.value >= '0' and self.current_token.value <= '9') {
-                        const digit = self.current_token.value - '0';
+                        const digit: usize = self.current_token.value - '0';
 
-                        // Check for multiplication overflow before computing
-                        if (min > std.math.maxInt(usize) / 10) return RegexError.InvalidQuantifier;
+                        // Check for multiplication/addition overflow before computing
+                        if (min > (std.math.maxInt(usize) - digit) / 10) return RegexError.InvalidQuantifier;
 
                         const new_min = min * 10 + digit;
 
@@ -1043,10 +1036,10 @@ pub const Parser = struct {
                         if (self.peek() == .literal and self.current_token.value >= '0' and self.current_token.value <= '9') {
                             max = 0;
                             while (self.peek() == .literal and self.current_token.value >= '0' and self.current_token.value <= '9') {
-                                const digit = self.current_token.value - '0';
+                                const digit: usize = self.current_token.value - '0';
 
-                                // Check for multiplication overflow
-                                if (max.? > std.math.maxInt(usize) / 10) {
+                                // Check for multiplication/addition overflow
+                                if (max.? > (std.math.maxInt(usize) - digit) / 10) {
                                     return RegexError.InvalidQuantifier;
                                 }
 
@@ -1085,27 +1078,42 @@ pub const Parser = struct {
         return node;
     }
 
-    fn literalSequenceFromBytes(self: *Parser, bytes: []const u8, span: common.Span) RegexError!*ast.Node {
-        if (bytes.len == 0) return ast.Node.createEmpty(self.allocator, span);
-        var node = try ast.Node.createLiteral(self.allocator, bytes[0], span);
+    fn literalSequenceFromParts(self: *Parser, head: []const u8, tail: []const u8, span: common.Span) RegexError!*ast.Node {
+        if (head.len == 0 and tail.len == 0) return ast.Node.createEmpty(self.allocator, span);
+        const first_byte = if (head.len > 0) head[0] else tail[0];
+        var node = try ast.Node.createLiteral(self.allocator, first_byte, span);
         errdefer node.destroy(self.allocator);
-        for (bytes[1..]) |b| {
+        const head_rest = if (head.len > 0) head[1..] else head;
+        const tail_rest = if (head.len > 0) tail else tail[1..];
+        for (head_rest) |b| {
             const next = try ast.Node.createLiteral(self.allocator, b, span);
+            errdefer next.destroy(self.allocator);
+            node = try ast.Node.createConcat(self.allocator, node, next, span);
+        }
+        for (tail_rest) |b| {
+            const next = try ast.Node.createLiteral(self.allocator, b, span);
+            errdefer next.destroy(self.allocator);
             node = try ast.Node.createConcat(self.allocator, node, next, span);
         }
         return node;
     }
 
-    fn decimalEscapeFallbackBytes(self: *Parser, token: Token, out: *[8]u8) []const u8 {
+    const DecimalFallback = struct {
+        head: [4]u8 = undefined,
+        head_len: usize = 0,
+        tail: []const u8 = &.{},
+    };
+
+    fn decimalEscapeFallback(self: *Parser, token: Token) DecimalFallback {
+        var res = DecimalFallback{};
+        if (token.name != null) return res;
         const digits = self.lexer.input[token.span.start + 1 .. token.span.end];
-        if (digits.len == 0) return out[0..0];
+        if (digits.len == 0 or digits[0] < '0' or digits[0] > '9') return res;
         if (digits[0] == '8' or digits[0] == '9') {
-            out[0] = digits[0];
-            if (digits.len > 1) {
-                @memcpy(out[1 .. 1 + digits[1..].len], digits[1..]);
-                return out[0 .. 1 + digits[1..].len];
-            }
-            return out[0..1];
+            res.head[0] = digits[0];
+            res.head_len = 1;
+            res.tail = digits[1..];
+            return res;
         }
 
         var value: u8 = digits[0] - '0';
@@ -1118,13 +1126,11 @@ pub const Parser = struct {
                 used = 3;
             }
         }
-        const encoded_len = std.unicode.utf8Encode(value, out[0..4]) catch 1;
-        if (encoded_len == 1 and value >= 0x80) out[0] = value;
-        if (digits.len > used) {
-            @memcpy(out[encoded_len .. encoded_len + digits[used..].len], digits[used..]);
-            return out[0 .. encoded_len + digits[used..].len];
-        }
-        return out[0..encoded_len];
+        const encoded_len = std.unicode.utf8Encode(value, res.head[0..4]) catch 1;
+        if (encoded_len == 1 and value >= 0x80) res.head[0] = value;
+        res.head_len = encoded_len;
+        res.tail = digits[used..];
+        return res;
     }
 
     /// True when the raw input starting at `start` (the byte just after a `{`)
@@ -1164,14 +1170,13 @@ pub const Parser = struct {
                 if (token.value >= 0xC0 and !self.bytes) {
                     var bytes: [4]u8 = undefined;
                     bytes[0] = token.value;
+                    const expected_len: usize = unicode.utf8ByteSequenceLength(token.value);
                     var len: usize = 1;
-                    while (self.current_token.token_type == .literal and
+                    while (len < expected_len and self.current_token.token_type == .literal and
                         self.current_token.value >= 0x80 and self.current_token.value < 0xC0)
                     {
-                        if (len < bytes.len) {
-                            bytes[len] = self.current_token.value;
-                            len += 1;
-                        }
+                        bytes[len] = self.current_token.value;
+                        len += 1;
                         try self.advance();
                     }
                     if (self.case_insensitive) {
@@ -1183,6 +1188,7 @@ pub const Parser = struct {
                     errdefer node.destroy(self.allocator);
                     for (bytes[1..len]) |b| {
                         const cont = try ast.Node.createLiteral(self.allocator, b, span);
+                        errdefer cont.destroy(self.allocator);
                         node = try ast.Node.createConcat(self.allocator, node, cont, span);
                     }
                     return node;
@@ -1262,8 +1268,8 @@ pub const Parser = struct {
                 errdefer if (name) |n| self.allocator.free(n);
                 const index = token.index; // 1-based capture group index; 0 for named-only references
                 if (name == null and index > self.total_capture_count and !(self.unicode or self.unicode_sets)) {
-                    var bytes: [8]u8 = undefined;
-                    return self.literalSequenceFromBytes(self.decimalEscapeFallbackBytes(token, &bytes), span);
+                    const fb = self.decimalEscapeFallback(token);
+                    return self.literalSequenceFromParts(fb.head[0..fb.head_len], fb.tail, span);
                 }
                 return ast.Node.createBackreference(self.allocator, index, name, span);
             },
@@ -1444,8 +1450,8 @@ pub const Parser = struct {
                                         'i' => 1 << 0,
                                         'm' => 1 << 1,
                                         's' => 1 << 2,
-                                        'x' => 1 << 3,
-                                        'U' => 1 << 4,
+                                        'x' => if (self.ecmascript) return RegexError.UnexpectedCharacter else 1 << 3,
+                                        'U' => if (self.ecmascript) return RegexError.UnexpectedCharacter else 1 << 4,
                                         else => return RegexError.UnexpectedCharacter,
                                     };
                                     const side = if (removing) &remove_mask else &add_mask;
@@ -1469,7 +1475,9 @@ pub const Parser = struct {
                             // Push the parse-time flag scope; restore on all exits.
                             const saved_extended = self.extended;
                             const saved_swap_greedy = self.swap_greedy;
+                            const saved_ci = self.case_insensitive;
                             self.setParseFlags(new_extended, new_swap_greedy);
+                            if (mod.i) |on| self.case_insensitive = on;
 
                             if (standalone) {
                                 // ECMAScript has no standalone `(?ims)` directive —
@@ -1477,6 +1485,7 @@ pub const Parser = struct {
                                 // form. A modifier group without a colon body is a
                                 // syntax error.
                                 if (self.ecmascript) {
+                                    self.case_insensitive = saved_ci;
                                     self.setParseFlags(saved_extended, saved_swap_greedy);
                                     return self.fail(RegexError.UnexpectedCharacter, .unrecognized_character_after_group_start);
                                 }
@@ -1485,6 +1494,7 @@ pub const Parser = struct {
                                 // flags apply to that remainder, then are restored
                                 // so siblings of the enclosing group are unaffected.
                                 self.expect(.rparen) catch |e| {
+                                    self.case_insensitive = saved_ci;
                                     self.setParseFlags(saved_extended, saved_swap_greedy);
                                     return e;
                                 };
@@ -1502,9 +1512,11 @@ pub const Parser = struct {
                                 if (new_extended != saved_extended) self.scope_extended = new_extended;
                                 if (new_swap_greedy != saved_swap_greedy) self.scope_swap_greedy = new_swap_greedy;
                                 const body = self.parseConcat() catch |e| {
+                                    self.case_insensitive = saved_ci;
                                     self.setParseFlags(saved_extended, saved_swap_greedy);
                                     return e;
                                 };
+                                self.case_insensitive = saved_ci;
                                 self.setParseFlags(saved_extended, saved_swap_greedy);
                                 errdefer body.destroy(self.allocator);
                                 const node = try ast.Node.createGroup(self.allocator, body, null, span);
@@ -1515,13 +1527,16 @@ pub const Parser = struct {
                             // Scoped group `(?...:body)`: consume `:` (now under the
                             // new lexer.extended), parse the body, restore, close.
                             self.advance() catch |e| {
+                                self.case_insensitive = saved_ci;
                                 self.setParseFlags(saved_extended, saved_swap_greedy);
                                 return e;
                             };
                             const body = self.parseAlternation() catch |e| {
+                                self.case_insensitive = saved_ci;
                                 self.setParseFlags(saved_extended, saved_swap_greedy);
                                 return e;
                             };
+                            self.case_insensitive = saved_ci;
                             self.setParseFlags(saved_extended, saved_swap_greedy);
                             errdefer body.destroy(self.allocator);
                             try self.expectWithReason(.rparen, .missing_closing_parenthesis);
@@ -1637,6 +1652,7 @@ pub const Parser = struct {
         if (end >= self.lexer.input.len) return RegexError.UnexpectedEndOfPattern;
 
         const name = try self.normalizeGroupName(self.lexer.input[start..end]);
+        errdefer self.allocator.free(name);
         self.lexer.pos = end + 1;
         self.lexer.pending_len = 0;
         self.lexer.pending_pos = 0;
@@ -1788,9 +1804,9 @@ pub const Parser = struct {
             .escape_b => 0x08, // Inside a class, \b is backspace, not a word boundary.
             .backref => blk: {
                 if (self.unicode or self.unicode_sets) break :blk null;
-                var bytes: [8]u8 = undefined;
-                const fallback = self.decimalEscapeFallbackBytes(self.current_token, &bytes);
-                break :blk if (fallback.len == 0) null else fallback[0];
+                if (self.current_token.name != null) break :blk null;
+                const fb = self.decimalEscapeFallback(self.current_token);
+                break :blk if (fb.head_len == 0) null else fb.head[0];
             },
             // These should not appear here
             .rbracket, .backslash, .escape_d, .escape_D, .escape_w, .escape_W, .escape_s, .escape_S, .escape_B, .escape_A, .escape_z, .escape_Z, .escape_p, .escape_P, .eof => null,
@@ -2195,7 +2211,7 @@ pub const Parser = struct {
             name = name[1..];
             if (name.len == 0) return self.fail(RegexError.InvalidEscapeSequence, .invalid_property_expression);
         }
-        if (lhs == null) if (try self.stringPropertyItem(name)) |item| {
+        if (self.unicode_sets and lhs == null) if (try self.stringPropertyItem(name)) |item| {
             // A property of strings can't be complemented (`\P{...}`).
             if (neg) return RegexError.UnexpectedCharacter;
             return item;
@@ -2264,11 +2280,16 @@ pub const Parser = struct {
     }
 
     fn parseSetOperand(self: *Parser, input: []const u8, i: *usize) RegexError!ast.Node.ClassItem {
+        if (i.* >= input.len) return self.fail(RegexError.InvalidCharacterClass, .missing_character_class_terminator);
         const c = input[i.*];
         if (c == '[') {
+            self.nesting_depth += 1;
+            if (self.nesting_depth > MAX_NESTING_DEPTH) return RegexError.NestingTooDeep;
+            defer self.nesting_depth -= 1;
             i.* += 1;
             const nested = try self.parseSetExpr(input, i);
-            if (i.* >= input.len or input[i.*] != ']') return RegexError.InvalidCharacterClass;
+            errdefer self.destroyClassSet(nested);
+            if (i.* >= input.len or input[i.*] != ']') return self.fail(RegexError.InvalidCharacterClass, .missing_character_class_terminator);
             i.* += 1; // consume ]
             return .{ .nested = nested };
         }
@@ -2313,6 +2334,9 @@ pub const Parser = struct {
             items.deinit(self.allocator);
         }
         var op: ast.Node.ClassOp = .union_;
+        if (i.* < input.len and input[i.*] == ']') {
+            return self.finishClassSet(&items, .union_, negated);
+        }
         const first = try self.parseSetOperand(input, i);
         try self.appendOwnedClassItem(&items, first);
 
@@ -2354,6 +2378,7 @@ pub const Parser = struct {
         i += 1; // consume ]
         // Resync the lexer to just past the class and re-read the next token.
         self.lexer.pos = i;
+        self.lexer.in_class = false;
         self.lexer.pending_len = 0;
         self.lexer.pending_pos = 0;
         self.current_token = try self.lexer.next();
@@ -2363,8 +2388,8 @@ pub const Parser = struct {
     fn parseUnicodeClassAtom(self: *Parser, input: []const u8, i: *usize, unicode_strict: bool) RegexError!ast.Node.ClassItem {
         if (i.* < input.len and input[i.*] == '[' and i.* + 1 < input.len and input[i.* + 1] == ':') {
             var end = i.* + 2;
-            while (end + 1 < input.len and !(input[end] == ':' and input[end + 1] == ']')) : (end += 1) {}
-            if (end + 1 >= input.len) return RegexError.InvalidCharacterClass;
+            while (end + 1 < input.len and input[end] != ']' and !(input[end] == ':' and input[end + 1] == ']')) : (end += 1) {}
+            if (end + 1 >= input.len or input[end] != ':') return RegexError.InvalidCharacterClass;
             const item = try self.byteClassItem(try self.getPosixClass(input[i.* + 2 .. end]));
             i.* = end + 2;
             return item;
@@ -2447,6 +2472,7 @@ pub const Parser = struct {
         errdefer node.destroy(self.allocator);
 
         self.lexer.pos = i;
+        self.lexer.in_class = false;
         self.lexer.pending_len = 0;
         self.lexer.pending_pos = 0;
         self.current_token = try self.lexer.next();
@@ -2538,6 +2564,7 @@ pub const Parser = struct {
                 var found_posix = false;
                 var i = current_pos + 2;
                 while (i + 1 < self.lexer.input.len) : (i += 1) {
+                    if (self.lexer.input[i] == ']') break;
                     if (self.lexer.input[i] == ':' and self.lexer.input[i + 1] == ']') {
                         // Found [:name:]
                         const class_name = self.lexer.input[current_pos + 2 .. i];
@@ -2578,8 +2605,6 @@ pub const Parser = struct {
             if (self.peek() == .literal and self.current_token.value == '-' and
                 self.lexer.input[self.current_token.span.start] == '-')
             {
-                // Look ahead to see if there's another character (not ])
-                const saved_pos = self.lexer.pos;
                 try self.advance(); // consume -
 
                 if (self.peek() == .rbracket or self.peek() == .eof) {
@@ -2589,8 +2614,8 @@ pub const Parser = struct {
                 } else {
                     // It's a range
                     const second_char = self.getCharClassChar() orelse {
-                        // Not a valid char, backtrack and treat '-' as literal
-                        self.lexer.pos = saved_pos;
+                        // Not a single char (e.g. shorthand `\d`): keep `-` as literal;
+                        // `self.current_token` is already the token after `-`.
                         try ranges.append(self.allocator, common.CharRange.init(first_char, first_char));
                         try ranges.append(self.allocator, common.CharRange.init('-', '-'));
                         continue;
