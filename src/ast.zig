@@ -299,6 +299,34 @@ pub const Node = struct {
             return false;
         }
 
+        /// Upper bound on the byte length of any single match of this class set
+        /// (accounting for 4-byte UTF-8 and 6-byte WTF-8 surrogate pairs).
+        pub fn maxByteLen(self: *const ClassSet) usize {
+            if (self.negated) return 6;
+            if (self.items.len == 0) return 0;
+            return switch (self.op) {
+                .union_ => blk: {
+                    var best: usize = 0;
+                    for (self.items) |it| best = @max(best, itemMaxByteLen(it));
+                    break :blk best;
+                },
+                .intersection => blk: {
+                    var best: usize = std.math.maxInt(usize);
+                    for (self.items) |it| best = @min(best, itemMaxByteLen(it));
+                    break :blk best;
+                },
+                .difference => itemMaxByteLen(self.items[0]),
+            };
+        }
+
+        fn itemMaxByteLen(it: ClassItem) usize {
+            return switch (it) {
+                .range, .property => 6,
+                .string => |s| s.len *| 6,
+                .nested => |n| n.maxByteLen(),
+            };
+        }
+
         pub fn matches(self: *const ClassSet, cp: u21, ignore_case: bool) bool {
             return self.matchesMode(cp, if (ignore_case) .unicode else .none);
         }

@@ -1253,14 +1253,25 @@ pub const Regex = struct {
         return unicode_mod.matchesSpec(cp, up.spec) != up.negated;
     }
 
-    fn unicodeRepeatRunAt(input: []const u8, up: ast.Node.UnicodeProp, start: usize, max: usize) UnicodeRepeatRun {
+    fn unicodeRepeatRunAt(self: *const Regex, input: []const u8, up: ast.Node.UnicodeProp, start: usize, max: usize) UnicodeRepeatRun {
+        const combine_surrogates = self.flags.unicode or self.flags.unicode_sets;
         var p = start;
         var run: usize = 0;
         var spec_matcher = unicode_mod.SpecMatcher.init(up.spec);
         while (p < input.len and run < max) {
             const dec = unicode_mod.decodeUtf8Lenient(input[p..]) orelse break;
-            if (spec_matcher.matches(dec.codepoint) == up.negated) break;
-            p += dec.len;
+            var cp = dec.codepoint;
+            var len: usize = dec.len;
+            if (combine_surrogates and common.isHighSurrogate(cp) and p + len < input.len) {
+                if (unicode_mod.decodeUtf8Lenient(input[p + len ..])) |lo| {
+                    if (common.isLowSurrogate(lo.codepoint)) {
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo.codepoint - 0xDC00);
+                        len += lo.len;
+                    }
+                }
+            }
+            if (spec_matcher.matches(cp) == up.negated) break;
+            p += len;
             run += 1;
         }
         return .{ .count = run, .end = p };
@@ -1479,16 +1490,16 @@ pub const Regex = struct {
         if (self.opt_info.unicode_repeat_atom) |ura| if (!self.flags.case_insensitive and self.repeatAtomFastPathOk()) {
             const max = ura.max orelse std.math.maxInt(usize);
             if (self.opt_info.anchored_start and self.opt_info.anchored_end) {
-                const run = unicodeRepeatRunAt(input, ura.property, 0, max);
+                const run = self.unicodeRepeatRunAt(input, ura.property, 0, max);
                 return run.end == input.len and repeatBoundsOk(run.count, ura.min, max);
             }
             if (self.opt_info.anchored_start) {
-                const run = unicodeRepeatRunAt(input, ura.property, 0, max);
+                const run = self.unicodeRepeatRunAt(input, ura.property, 0, max);
                 return repeatBoundsOk(run.count, ura.min, max);
             }
             var p: usize = 0;
             while (p < input.len) {
-                const run = unicodeRepeatRunAt(input, ura.property, p, max);
+                const run = self.unicodeRepeatRunAt(input, ura.property, p, max);
                 if (run.count >= ura.min) return true;
                 p = if (run.end > p) run.end else nextCodepointStart(input, p);
             }
@@ -1749,14 +1760,14 @@ pub const Regex = struct {
         if (self.opt_info.unicode_repeat_atom) |ura| if (!self.flags.case_insensitive and self.repeatAtomFastPathOk()) {
             const max = ura.max orelse std.math.maxInt(usize);
             if (self.opt_info.anchored_start and self.opt_info.anchored_end) {
-                const run = unicodeRepeatRunAt(input, ura.property, 0, max);
+                const run = self.unicodeRepeatRunAt(input, ura.property, 0, max);
                 if (run.end == input.len and repeatBoundsOk(run.count, ura.min, max)) {
                     return Match{ .slice = input[0..run.end], .start = 0, .end = run.end };
                 }
                 return null;
             }
             if (self.opt_info.anchored_start) {
-                const run = unicodeRepeatRunAt(input, ura.property, 0, max);
+                const run = self.unicodeRepeatRunAt(input, ura.property, 0, max);
                 if (repeatBoundsOk(run.count, ura.min, max)) {
                     return Match{ .slice = input[0..run.end], .start = 0, .end = run.end };
                 }
@@ -1764,7 +1775,7 @@ pub const Regex = struct {
             }
             var p: usize = 0;
             while (p < input.len) {
-                const run = unicodeRepeatRunAt(input, ura.property, p, max);
+                const run = self.unicodeRepeatRunAt(input, ura.property, p, max);
                 if (run.count >= ura.min) {
                     return Match{ .slice = input[p..run.end], .start = p, .end = run.end };
                 }
@@ -1926,7 +1937,7 @@ pub const Regex = struct {
             const max = ura.max orelse std.math.maxInt(usize);
             var p = from;
             while (p < input.len) {
-                const run = unicodeRepeatRunAt(input, ura.property, p, max);
+                const run = self.unicodeRepeatRunAt(input, ura.property, p, max);
                 if (run.count >= ura.min) {
                     return Match{ .slice = input[p..run.end], .start = p, .end = run.end };
                 }

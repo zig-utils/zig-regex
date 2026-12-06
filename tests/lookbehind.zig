@@ -174,3 +174,54 @@ test "lookbehind in findAll" {
     try std.testing.expectEqualStrings("foo", matches[1].slice);
     try std.testing.expectEqualStrings("bar", matches[2].slice);
 }
+
+test "lookbehind: ECMAScript loop captures, /v \\q{} backtracking, and \\p{} WTF-8 surrogate pairs" {
+    const allocator = std.testing.allocator;
+
+    // 1. ECMAScript lookbehind loop captures
+    {
+        var re = try Regex.compileWithFlags(allocator, "(?<=a(b)*)c", .{ .ecmascript = true });
+        defer re.deinit();
+        if (try re.find("abc")) |m| {
+            var mut = m;
+            defer mut.deinit(allocator);
+            try std.testing.expectEqualStrings("c", m.slice);
+            try std.testing.expect(m.captures_present[0]);
+            try std.testing.expectEqualStrings("b", m.captures[0]);
+        } else return error.TestExpectedMatch;
+    }
+    {
+        var re = try Regex.compileWithFlags(allocator, "(?<=ab(b)?)c", .{ .ecmascript = true });
+        defer re.deinit();
+        if (try re.find("abc")) |m| {
+            var mut = m;
+            defer mut.deinit(allocator);
+            try std.testing.expectEqualStrings("c", m.slice);
+            try std.testing.expect(!m.captures_present[0]);
+        } else return error.TestExpectedMatch;
+    }
+
+    // 2. /v \q{} string backtracking in lookbehind (longest "ab" fails "xa", must backtrack to "b")
+    {
+        var re = try Regex.compileWithFlags(allocator, "(?<=xa[\\q{b|ab}])c", .{ .ecmascript = true, .unicode_sets = true });
+        defer re.deinit();
+        const m = (try re.find("xabc")) orelse return error.TestExpectedMatch;
+        try std.testing.expectEqualStrings("c", m.slice);
+    }
+
+    // 3. \p{L} combines WTF-8 surrogate pairs (U+1D400 = D835 DC00) forward and in lookbehind
+    const wtf8_bold_A = "\xED\xA0\xB5\xED\xB0\x80";
+    {
+        var re = try Regex.compileWithFlags(allocator, "\\p{L}", .{ .ecmascript = true, .unicode = true });
+        defer re.deinit();
+        const m = (try re.find(wtf8_bold_A)) orelse return error.TestExpectedMatch;
+        try std.testing.expectEqual(@as(usize, 0), m.start);
+        try std.testing.expectEqual(@as(usize, 6), m.end);
+    }
+    {
+        var re = try Regex.compileWithFlags(allocator, "(?<=\\p{L})x", .{ .ecmascript = true, .unicode_sets = true });
+        defer re.deinit();
+        const m = (try re.find(wtf8_bold_A ++ "x")) orelse return error.TestExpectedMatch;
+        try std.testing.expectEqualStrings("x", m.slice);
+    }
+}
