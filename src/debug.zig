@@ -41,9 +41,9 @@ const Color = struct {
 pub const Visualizer = struct {
     allocator: std.mem.Allocator,
     config: DebugConfig,
-    writer: std.io.AnyWriter,
+    writer: *std.Io.Writer,
 
-    pub fn init(allocator: std.mem.Allocator, config: DebugConfig, writer: std.io.AnyWriter) Visualizer {
+    pub fn init(allocator: std.mem.Allocator, config: DebugConfig, writer: *std.Io.Writer) Visualizer {
         return .{
             .allocator = allocator,
             .config = config,
@@ -127,8 +127,14 @@ pub const Visualizer = struct {
             },
             .group => {
                 const group = node.data.group;
-                if (group.capturing) {
-                    try self.writer.print("{s}{s}Group{s} (capturing)\n", .{ prefix, node_color, reset });
+                if (group.capture_index) |idx| {
+                    if (group.name) |name| {
+                        try self.writer.print("{s}{s}Group{s} (#{d} \"{s}\")\n", .{ prefix, node_color, reset, idx, name });
+                    } else {
+                        try self.writer.print("{s}{s}Group{s} (#{d})\n", .{ prefix, node_color, reset, idx });
+                    }
+                } else if (group.atomic) {
+                    try self.writer.print("{s}{s}Group{s} (atomic)\n", .{ prefix, node_color, reset });
                 } else {
                     try self.writer.print("{s}{s}Group{s} (non-capturing)\n", .{ prefix, node_color, reset });
                 }
@@ -148,9 +154,42 @@ pub const Visualizer = struct {
                 const anchor_str = switch (node.data.anchor) {
                     .start_line => "^",
                     .end_line => "$",
+                    .start_text => "\\A",
+                    .end_text => "\\z",
+                    .end_text_before_newline => "\\Z",
                     .word_boundary => "\\b",
+                    .non_word_boundary => "\\B",
                 };
                 try self.writer.print("{s}{s}Anchor{s}: {s}\n", .{ prefix, node_color, reset, anchor_str });
+            },
+            .lookahead => {
+                const kind = if (node.data.lookahead.positive) "positive" else "negative";
+                try self.writer.print("{s}{s}Lookahead{s} ({s})\n", .{ prefix, node_color, reset, kind });
+                const new_prefix = try std.fmt.allocPrint(self.allocator, "{s}  ", .{prefix});
+                defer self.allocator.free(new_prefix);
+                try self.printNode(node.data.lookahead.child, depth + 1, new_prefix);
+            },
+            .lookbehind => {
+                const kind = if (node.data.lookbehind.positive) "positive" else "negative";
+                try self.writer.print("{s}{s}Lookbehind{s} ({s})\n", .{ prefix, node_color, reset, kind });
+                const new_prefix = try std.fmt.allocPrint(self.allocator, "{s}  ", .{prefix});
+                defer self.allocator.free(new_prefix);
+                try self.printNode(node.data.lookbehind.child, depth + 1, new_prefix);
+            },
+            .backref => {
+                if (node.data.backref.name) |name| {
+                    try self.writer.print("{s}{s}Backref{s}: \\k<{s}>\n", .{ prefix, node_color, reset, name });
+                } else {
+                    try self.writer.print("{s}{s}Backref{s}: \\{d}\n", .{ prefix, node_color, reset, node.data.backref.index });
+                }
+            },
+            .unicode_property => {
+                const kind: u8 = if (node.data.unicode_property.negated) 'P' else 'p';
+                try self.writer.print("{s}{s}UnicodeProperty{s} (\\{c}{{...}})\n", .{ prefix, node_color, reset, kind });
+            },
+            .class_set => {
+                const cs = node.data.class_set;
+                try self.writer.print("{s}{s}ClassSet{s} ({s}, {d} items)\n", .{ prefix, node_color, reset, if (cs.negated) "negated" else "positive", cs.items.len });
             },
             .empty => {
                 try self.writer.print("{s}{s}Empty{s}\n", .{ prefix, node_color, reset });
@@ -167,8 +206,8 @@ pub const Visualizer = struct {
             try self.writer.writeAll("=== NFA Structure ===\n");
         }
 
-        try self.writer.print("Start state: {d}\n", .{nfa.start});
-        try self.writer.print("Accept state: {d}\n", .{nfa.accept});
+        try self.writer.print("Start state: {d}\n", .{nfa.start_state});
+        try self.writer.print("Accept states: {d}\n", .{nfa.accept_states.items.len});
         try self.writer.print("Total states: {d}\n\n", .{nfa.states.items.len});
 
         const state_color = if (self.config.use_colors) Color.green else "";
@@ -176,8 +215,8 @@ pub const Visualizer = struct {
         const reset = if (self.config.use_colors) Color.reset else "";
 
         for (nfa.states.items, 0..) |state, i| {
-            const is_start = i == nfa.start;
-            const is_accept = i == nfa.accept;
+            const is_start = i == nfa.start_state;
+            const is_accept = state.is_accepting;
 
             if (is_start and is_accept) {
                 try self.writer.print("{s}State {d}{s} [START, ACCEPT]\n", .{ state_color, i, reset });
@@ -191,14 +230,14 @@ pub const Visualizer = struct {
 
             // Print transitions
             for (state.transitions.items) |trans| {
-                try self.writer.print("  {s}→{s} State {d} ", .{ trans_color, reset, trans.target });
+                try self.writer.print("  {s}→{s} State {d} ", .{ trans_color, reset, trans.to });
 
-                switch (trans.condition) {
+                switch (trans.data) {
                     .char => |c| {
                         if (std.ascii.isPrint(c)) {
                             try self.writer.print("on '{c}'\n", .{c});
                         } else {
-                            try self.writer.print("on 0x{x}\n", .{c});
+                            try self.writer.print("on 0x{x:0>2}\n", .{c});
                         }
                     },
                     .char_class => |cc| {
@@ -218,15 +257,17 @@ pub const Visualizer = struct {
                         const anchor_str = switch (anchor) {
                             .start_line => "^",
                             .end_line => "$",
+                            .start_text => "\\A",
+                            .end_text => "\\z",
+                            .end_text_before_newline => "\\Z",
                             .word_boundary => "\\b",
+                            .non_word_boundary => "\\B",
                         };
                         try self.writer.print("on {s} (anchor)\n", .{anchor_str});
                     },
-                    .capture_start => |group_id| {
-                        try self.writer.print("on CAPTURE_START({d})\n", .{group_id});
-                    },
-                    .capture_end => |group_id| {
-                        try self.writer.print("on CAPTURE_END({d})\n", .{group_id});
+                    .literal_assertion => |la| {
+                        const prefix_s = if (la.behind) (if (la.positive) "(?<=" else "(?<!") else (if (la.positive) "(?=" else "(?!");
+                        try self.writer.print("on {s}{s}) (assertion)\n", .{ prefix_s, la.bytes[0..la.len] });
                     },
                 }
             }
@@ -282,21 +323,44 @@ pub const Visualizer = struct {
         try self.writer.writeAll("\n");
     }
 
+    fn writeDotEscaped(writer: *std.Io.Writer, text: []const u8) !void {
+        for (text) |c| switch (c) {
+            '"' => try writer.writeAll("\\\""),
+            '\\' => try writer.writeAll("\\\\"),
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            else => try writer.writeByte(c),
+        };
+    }
+
     /// Generate DOT graph for NFA (Graphviz format)
     pub fn generateDotGraph(self: *Visualizer, nfa: *const compiler.NFA, pattern: []const u8) !void {
         try self.writer.writeAll("digraph NFA {\n");
         try self.writer.writeAll("  rankdir=LR;\n");
         try self.writer.writeAll("  node [shape=circle];\n");
-        try self.writer.print("  label=\"Pattern: {s}\";\n", .{pattern});
+        try self.writer.writeAll("  label=\"Pattern: ");
+        try writeDotEscaped(self.writer, pattern);
+        try self.writer.writeAll("\";\n");
         try self.writer.writeAll("  labelloc=\"t\";\n\n");
 
         // Mark start and accept states with different shapes
-        try self.writer.print("  {d} [shape=doublecircle, style=bold, label=\"{d}\\nSTART\"];\n", .{ nfa.start, nfa.start });
-        try self.writer.print("  {d} [shape=doublecircle, label=\"{d}\\nACCEPT\"];\n", .{ nfa.accept, nfa.accept });
+        if (nfa.start_state < nfa.states.items.len) {
+            const start_accept = nfa.states.items[nfa.start_state].is_accepting;
+            if (start_accept) {
+                try self.writer.print("  {d} [shape=doublecircle, style=bold, label=\"{d}\\nSTART/ACCEPT\"];\n", .{ nfa.start_state, nfa.start_state });
+            } else {
+                try self.writer.print("  {d} [shape=circle, style=bold, label=\"{d}\\nSTART\"];\n", .{ nfa.start_state, nfa.start_state });
+            }
+        }
+        for (nfa.accept_states.items) |acc| {
+            if (acc != nfa.start_state) {
+                try self.writer.print("  {d} [shape=doublecircle, label=\"{d}\\nACCEPT\"];\n", .{ acc, acc });
+            }
+        }
 
         // Add invisible start node
         try self.writer.writeAll("  start [shape=none, label=\"\"];\n");
-        try self.writer.print("  start -> {d};\n\n", .{nfa.start});
+        try self.writer.print("  start -> {d};\n\n", .{nfa.start_state});
 
         // Add transitions
         for (nfa.states.items, 0..) |state, from| {
@@ -304,8 +368,10 @@ pub const Visualizer = struct {
                 const label = try self.getTransitionLabel(trans);
                 defer self.allocator.free(label);
 
-                const style = if (trans.condition == .epsilon) "dashed" else "solid";
-                try self.writer.print("  {d} -> {d} [label=\"{s}\", style={s}];\n", .{ from, trans.target, label, style });
+                const style = if (trans.transition_type == .epsilon) "dashed" else "solid";
+                try self.writer.print("  {d} -> {d} [label=\"", .{ from, trans.to });
+                try writeDotEscaped(self.writer, label);
+                try self.writer.print("\", style={s}];\n", .{style});
             }
         }
 
@@ -313,12 +379,12 @@ pub const Visualizer = struct {
     }
 
     fn getTransitionLabel(self: *Visualizer, trans: compiler.Transition) ![]const u8 {
-        return switch (trans.condition) {
+        return switch (trans.data) {
             .char => |c| blk: {
                 if (std.ascii.isPrint(c)) {
                     break :blk try std.fmt.allocPrint(self.allocator, "{c}", .{c});
                 } else {
-                    break :blk try std.fmt.allocPrint(self.allocator, "\\\\x{x:0>2}", .{c});
+                    break :blk try std.fmt.allocPrint(self.allocator, "\\x{x:0>2}", .{c});
                 }
             },
             .char_class => |cc| blk: {
@@ -334,12 +400,18 @@ pub const Visualizer = struct {
                 const str = switch (anchor) {
                     .start_line => "^",
                     .end_line => "$",
-                    .word_boundary => "\\\\b",
+                    .start_text => "\\A",
+                    .end_text => "\\z",
+                    .end_text_before_newline => "\\Z",
+                    .word_boundary => "\\b",
+                    .non_word_boundary => "\\B",
                 };
                 break :blk try std.fmt.allocPrint(self.allocator, "{s}", .{str});
             },
-            .capture_start => |id| try std.fmt.allocPrint(self.allocator, "CAP_START({d})", .{id}),
-            .capture_end => |id| try std.fmt.allocPrint(self.allocator, "CAP_END({d})", .{id}),
+            .literal_assertion => |la| blk: {
+                const p = if (la.behind) (if (la.positive) "(?<=" else "(?<!") else (if (la.positive) "(?=" else "(?!");
+                break :blk try std.fmt.allocPrint(self.allocator, "{s}{s})", .{ p, la.bytes[0..la.len] });
+            },
         };
     }
 };
@@ -363,6 +435,7 @@ pub const PatternAnalyzer = struct {
             .suggestions = try std.ArrayList([]const u8).initCapacity(self.allocator, 0),
             .allocator = self.allocator,
         };
+        errdefer analysis.deinit();
 
         // Check for common issues
         try self.detectIssues(tree.root, &analysis);
@@ -377,12 +450,12 @@ pub const PatternAnalyzer = struct {
             .concat => blk: {
                 const left = self.calculateComplexity(node.data.concat.left);
                 const right = self.calculateComplexity(node.data.concat.right);
-                break :blk left + right;
+                break :blk left +| right;
             },
             .alternation => blk: {
                 const left = self.calculateComplexity(node.data.alternation.left);
                 const right = self.calculateComplexity(node.data.alternation.right);
-                break :blk left + right + 1;
+                break :blk left +| right +| 1;
             },
             .star, .plus => blk: {
                 const child = switch (node.node_type) {
@@ -390,13 +463,13 @@ pub const PatternAnalyzer = struct {
                     .plus => self.calculateComplexity(node.data.plus.child),
                     else => unreachable,
                 };
-                break :blk child * 3; // Quantifiers add complexity
+                break :blk child *| 3; // Quantifiers add complexity
             },
-            .optional => self.calculateComplexity(node.data.optional.child) + 1,
+            .optional => self.calculateComplexity(node.data.optional.child) +| 1,
             .repeat => blk: {
                 const child = self.calculateComplexity(node.data.repeat.child);
                 const max = node.data.repeat.bounds.max orelse 10;
-                break :blk child * max;
+                break :blk child *| max;
             },
             .group => self.calculateComplexity(node.data.group.child),
             .lookahead, .lookbehind => blk: {
@@ -405,7 +478,7 @@ pub const PatternAnalyzer = struct {
                     .lookbehind => self.calculateComplexity(node.data.lookbehind.child),
                     else => unreachable,
                 };
-                break :blk child * 5; // Assertions add significant complexity
+                break :blk child *| 5; // Assertions add significant complexity
             },
             .backref => 5, // Backreferences are complex
         };
@@ -413,7 +486,9 @@ pub const PatternAnalyzer = struct {
 
     fn canMatchEmpty(self: *PatternAnalyzer, node: *ast.Node) bool {
         return switch (node.node_type) {
-            .literal, .any, .char_class, .backref, .unicode_property, .class_set => false,
+            .literal, .any, .char_class, .unicode_property => false,
+            .class_set => node.data.class_set.canMatchEmpty(),
+            .backref => true,
             .empty, .anchor, .lookahead, .lookbehind => true,
             .concat => blk: {
                 const left = self.canMatchEmpty(node.data.concat.left);
@@ -438,18 +513,26 @@ pub const PatternAnalyzer = struct {
     fn detectIssues(self: *PatternAnalyzer, node: *ast.Node, analysis: *PatternAnalysis) !void {
         switch (node.node_type) {
             .star => {
-                // Check for nested quantifiers
                 if (self.hasQuantifier(node.data.star.child)) {
                     try analysis.warnings.append(self.allocator, "Nested quantifiers detected - may cause performance issues");
                 }
+                try self.detectIssues(node.data.star.child, analysis);
             },
             .plus => {
                 if (self.hasQuantifier(node.data.plus.child)) {
                     try analysis.warnings.append(self.allocator, "Nested quantifiers detected - may cause performance issues");
                 }
+                try self.detectIssues(node.data.plus.child, analysis);
             },
+            .repeat => {
+                const r = node.data.repeat;
+                if ((r.bounds.max == null or r.bounds.max.? > 1) and self.hasQuantifier(r.child)) {
+                    try analysis.warnings.append(self.allocator, "Nested quantifiers detected - may cause performance issues");
+                }
+                try self.detectIssues(r.child, analysis);
+            },
+            .optional => try self.detectIssues(node.data.optional.child, analysis),
             .alternation => {
-                // Recursively check both branches
                 try self.detectIssues(node.data.alternation.left, analysis);
                 try self.detectIssues(node.data.alternation.right, analysis);
             },
@@ -457,17 +540,19 @@ pub const PatternAnalyzer = struct {
                 try self.detectIssues(node.data.concat.left, analysis);
                 try self.detectIssues(node.data.concat.right, analysis);
             },
-            .group => {
-                try self.detectIssues(node.data.group.child, analysis);
-            },
+            .group => try self.detectIssues(node.data.group.child, analysis),
+            .lookahead => try self.detectIssues(node.data.lookahead.child, analysis),
+            .lookbehind => try self.detectIssues(node.data.lookbehind.child, analysis),
             else => {},
         }
     }
 
     fn hasQuantifier(self: *PatternAnalyzer, node: *ast.Node) bool {
-        _ = self;
         return switch (node.node_type) {
             .star, .plus, .optional, .repeat => true,
+            .group => self.hasQuantifier(node.data.group.child),
+            .concat => self.hasQuantifier(node.data.concat.left) or self.hasQuantifier(node.data.concat.right),
+            .alternation => self.hasQuantifier(node.data.alternation.left) or self.hasQuantifier(node.data.alternation.right),
             else => false,
         };
     }
@@ -487,3 +572,39 @@ pub const PatternAnalysis = struct {
         self.suggestions.deinit(self.allocator);
     }
 };
+
+test "debug: visualizer AST, NFA, DOT, and nested-quantifier analysis" {
+    const allocator = std.testing.allocator;
+    const parser_mod = @import("parser.zig");
+
+    var p = try parser_mod.Parser.init(allocator, "^(?<w>[a-z]+)+\\b");
+    var tree = try p.parse();
+    defer tree.deinit();
+
+    var comp = compiler.Compiler.init(allocator);
+    defer comp.deinit();
+    const nfa = try comp.compile(&tree);
+
+    var opt = optimizer.Optimizer.init(allocator);
+    var opt_info = try opt.analyze(tree.root);
+    defer opt_info.deinit(allocator);
+
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    var vis = Visualizer.init(allocator, .{ .use_colors = false }, &aw.writer);
+    try vis.visualizeAST(tree.root);
+    try vis.visualizeNFA(nfa);
+    try vis.visualizeOptimizations(&opt_info);
+    try vis.generateDotGraph(nfa, "\"quoted\"\\b");
+
+    const out = aw.written();
+    try std.testing.expect(std.mem.indexOf(u8, out, "=== AST Structure ===") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "=== NFA Structure ===") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "digraph NFA") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\\\"quoted\\\"\\\\b") != null);
+
+    var analyzer = PatternAnalyzer.init(allocator);
+    var analysis = try analyzer.analyze("^(?<w>[a-z]+)+\\b", &tree, &opt_info);
+    defer analysis.deinit();
+    try std.testing.expect(analysis.warnings.items.len >= 1);
+}

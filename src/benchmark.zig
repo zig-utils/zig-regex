@@ -8,7 +8,7 @@ fn monotonicNs() u64 {
         else => .MONOTONIC,
     };
     var ts: std.c.timespec = undefined;
-    _ = std.c.clock_gettime(clk, &ts);
+    if (std.c.clock_gettime(clk, &ts) != 0) return 0;
     return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
 }
 
@@ -33,8 +33,8 @@ pub fn benchmark(
     }
 
     const end = monotonicNs();
-    const elapsed_ns = @as(u64, @intCast(end - start));
-    const avg_ns = elapsed_ns / iterations;
+    const elapsed_ns = end -| start;
+    const avg_ns = if (iterations > 0) elapsed_ns / iterations else 0;
     const avg_us = avg_ns / 1000;
 
     std.debug.print("{s}: {d} iterations, avg {d}μs per match\n", .{ name, iterations, avg_us });
@@ -54,9 +54,14 @@ pub fn benchmarkCompile(
     }
 
     const end = monotonicNs();
-    const elapsed_ns = @as(u64, @intCast(end - start));
-    const avg_ns = elapsed_ns / iterations;
+    const elapsed_ns = end -| start;
+    const avg_ns = if (iterations > 0) elapsed_ns / iterations else 0;
     const avg_us = avg_ns / 1000;
 
     std.debug.print("{s}: {d} compilations, avg {d}μs per compile\n", .{ name, iterations, avg_us });
+}
+
+test "benchmark handles zero iterations safely" {
+    try benchmark(std.testing.allocator, "zero", "abc", "abc", 0);
+    try benchmarkCompile(std.testing.allocator, "zero", "abc", 0);
 }

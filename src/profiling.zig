@@ -1,15 +1,17 @@
 const std = @import("std");
 
-/// Instant was removed in zig 0.17-dev; stub an `Instant` that
-/// returns 0 so the profiler still compiles cleanly. Elapsed-time values
-/// will be 0 until a 0.17-native clock source (e.g. std.Io.Clock) is
-/// threaded through the Profiler.
+/// Monotonic timestamp backed by Zig's standard `std.Io.Clock.awake` (works
+/// without requiring libc to be linked).
 const Instant = struct {
+    ns: i96,
+
     pub fn now() !Instant {
-        return .{};
+        const ts = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io());
+        return .{ .ns = ts.nanoseconds };
     }
-    pub fn since(_: Instant, _: Instant) u64 {
-        return 0;
+    pub fn since(self: Instant, earlier: Instant) u64 {
+        const diff = self.ns - earlier.ns;
+        return if (diff > 0) @intCast(diff) else 0;
     }
 };
 
@@ -18,7 +20,8 @@ pub const Profiler = struct {
     allocator: std.mem.Allocator,
     enabled: bool,
     metrics: Metrics,
-    start_time: ?Instant,
+    compile_start: ?Instant = null,
+    match_start: ?Instant = null,
 
     pub const Metrics = struct {
         compilation_time_ns: u64 = 0,
@@ -36,15 +39,7 @@ pub const Profiler = struct {
             self.* = Metrics{};
         }
 
-        pub fn format(
-            self: Metrics,
-            comptime fmt: []const u8,
-            options: std.fmt.FormatOptions,
-            writer: anytype,
-        ) !void {
-            _ = fmt;
-            _ = options;
-
+        pub fn format(self: Metrics, writer: *std.Io.Writer) std.Io.Writer.Error!void {
             try writer.writeAll("\n=== Regex Performance Metrics ===\n");
             try writer.print("Compilation time: {d}μs\n", .{self.compilation_time_ns / 1000});
             try writer.print("Match time: {d}μs\n", .{self.match_time_ns / 1000});
@@ -67,20 +62,22 @@ pub const Profiler = struct {
             .allocator = allocator,
             .enabled = enabled,
             .metrics = Metrics{},
-            .start_time = if (enabled) Instant.now() catch null else null,
+            .compile_start = null,
+            .match_start = null,
         };
     }
 
     /// Start timing a compilation phase
     pub fn startCompilation(self: *Profiler) void {
         if (!self.enabled) return;
-        self.start_time = Instant.now() catch null;
+        self.compile_start = Instant.now() catch null;
     }
 
     /// End timing a compilation phase
     pub fn endCompilation(self: *Profiler) void {
         if (!self.enabled) return;
-        const start = self.start_time orelse return;
+        const start = self.compile_start orelse return;
+        self.compile_start = null;
         const now = Instant.now() catch return;
         self.metrics.compilation_time_ns += now.since(start);
     }
@@ -88,13 +85,14 @@ pub const Profiler = struct {
     /// Start timing a match operation
     pub fn startMatch(self: *Profiler) void {
         if (!self.enabled) return;
-        self.start_time = Instant.now() catch null;
+        self.match_start = Instant.now() catch null;
     }
 
     /// End timing a match operation
     pub fn endMatch(self: *Profiler) void {
         if (!self.enabled) return;
-        const start = self.start_time orelse return;
+        const start = self.match_start orelse return;
+        self.match_start = null;
         const now = Instant.now() catch return;
         self.metrics.match_time_ns += now.since(start);
         self.metrics.match_count += 1;
@@ -142,9 +140,7 @@ pub const Profiler = struct {
     /// Record memory deallocation
     pub fn recordDeallocation(self: *Profiler, bytes: usize) void {
         if (!self.enabled) return;
-        if (bytes <= self.metrics.bytes_allocated) {
-            self.metrics.bytes_allocated -= bytes;
-        }
+        self.metrics.bytes_allocated -|= bytes;
     }
 
     /// Get current metrics
@@ -155,13 +151,14 @@ pub const Profiler = struct {
     /// Reset all metrics
     pub fn reset(self: *Profiler) void {
         self.metrics.reset();
-        self.start_time = if (self.enabled) Instant.now() catch null else null;
+        self.compile_start = null;
+        self.match_start = null;
     }
 
     /// Print metrics to stderr
     pub fn printMetrics(self: *const Profiler) void {
         if (!self.enabled) return;
-        std.debug.print("{any}", .{self.metrics});
+        std.debug.print("{f}", .{self.metrics});
     }
 };
 
@@ -237,4 +234,22 @@ test "scoped timer" {
 
     const metrics = profiler.getMetrics();
     try std.testing.expectEqual(@as(usize, 1), metrics.match_count);
+}
+
+test "profiler formats metrics with {f} and separates compile/match timers" {
+    const allocator = std.testing.allocator;
+    var profiler = Profiler.init(allocator, true);
+    profiler.startCompilation();
+    profiler.endMatch(); // must be a no-op since startMatch was not called
+    try std.testing.expectEqual(@as(usize, 0), profiler.getMetrics().match_count);
+    profiler.endCompilation();
+
+    profiler.recordAllocation(100);
+    profiler.recordDeallocation(200); // saturates cleanly at 0
+    try std.testing.expectEqual(@as(usize, 0), profiler.getMetrics().bytes_allocated);
+    try std.testing.expectEqual(@as(usize, 100), profiler.getMetrics().peak_memory);
+
+    const formatted = try std.fmt.allocPrint(allocator, "{f}", .{profiler.getMetrics()});
+    defer allocator.free(formatted);
+    try std.testing.expect(std.mem.indexOf(u8, formatted, "=== Regex Performance Metrics ===") != null);
 }
