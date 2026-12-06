@@ -26,13 +26,155 @@ const std = @import("std");
 const ast = @import("ast.zig");
 const common = @import("common.zig");
 const vm = @import("vm.zig");
+const simd = @import("literals/simd.zig");
+
+const SegmentAccel = union(enum) {
+    table,
+    single: u8,
+    neg1: u8,
+    neg2: [2]u8,
+    range: struct { lo: u8, span: u8 },
+    shufti: simd.Shufti,
+
+    fn classify(tbl: *const [256]bool) SegmentAccel {
+        var n_set: usize = 0;
+        var first_in: u8 = 0;
+        var last_in: u8 = 0;
+        var miss: [2]u8 = .{ 0, 0 };
+        var n_miss: usize = 0;
+        for (0..256) |b| {
+            if (tbl[b]) {
+                if (n_set == 0) first_in = @intCast(b);
+                last_in = @intCast(b);
+                n_set += 1;
+            } else {
+                if (n_miss < 2) miss[n_miss] = @intCast(b);
+                n_miss += 1;
+            }
+        }
+        if (n_set == 1) return .{ .single = first_in };
+        if (n_miss == 1) return .{ .neg1 = miss[0] };
+        if (n_miss == 2) return .{ .neg2 = miss };
+        if (n_set >= 2 and n_set < 256 and @as(usize, last_in) - @as(usize, first_in) + 1 == n_set) {
+            return .{ .range = .{ .lo = first_in, .span = last_in - first_in } };
+        }
+        if (simd.has_shuffle) {
+            if (simd.Shufti.build(tbl)) |sh| return .{ .shufti = sh };
+        }
+        return .table;
+    }
+};
 
 const Segment = struct {
     table: [256]bool,
+    accel: SegmentAccel,
     min: usize,
     max: ?usize, // null = unbounded
     /// True when the atom can match a variable number of bytes (max != min).
     variable: bool,
+    /// True when no byte >= 0x80 is in `table` (zero non-ASCII checks needed).
+    ascii_only: bool,
+
+    fn scanRaw(self: *const Segment, input: []const u8, start: usize, limit: usize) usize {
+        const V = @Vector(16, u8);
+        var p = start;
+        switch (self.accel) {
+            .single => |b| {
+                const vb: V = @splat(b);
+                while (p + 16 <= limit) : (p += 16) {
+                    const miss = @as(V, input[p..][0..16].*) != vb;
+                    if (@reduce(.Or, miss)) return p + @ctz(@as(u16, @bitCast(miss)));
+                }
+                while (p < limit and input[p] == b) : (p += 1) {}
+                return p;
+            },
+            .neg1 => |b| return std.mem.indexOfScalarPos(u8, input[0..limit], start, b) orelse limit,
+            .neg2 => |ab| {
+                const va: V = @splat(ab[0]);
+                const vb: V = @splat(ab[1]);
+                while (p + 16 <= limit) : (p += 16) {
+                    const c: V = input[p..][0..16].*;
+                    const stop = (c == va) | (c == vb);
+                    if (@reduce(.Or, stop)) return p + @ctz(@as(u16, @bitCast(stop)));
+                }
+                while (p < limit and input[p] != ab[0] and input[p] != ab[1]) : (p += 1) {}
+                return p;
+            },
+            .range => |r| {
+                const vlo: V = @splat(r.lo);
+                const vspan: V = @splat(r.span);
+                while (p + 16 <= limit) : (p += 16) {
+                    const miss = (@as(V, input[p..][0..16].*) -% vlo) > vspan;
+                    if (@reduce(.Or, miss)) return p + @ctz(@as(u16, @bitCast(miss)));
+                }
+                while (p < limit and (input[p] -% r.lo) <= r.span) : (p += 1) {}
+                return p;
+            },
+            .shufti => |sh| return sh.skipWhile(input, start, limit),
+            .table => {
+                while (p < limit and self.table[input[p]]) : (p += 1) {}
+                return p;
+            },
+        }
+    }
+
+    fn scan(self: *const Segment, input: []const u8, start: usize, bytes_mode: bool) error{OnePassNonAscii}!usize {
+        const mx = self.max orelse std.math.maxInt(usize);
+        const limit = start + @min(input.len - start, mx);
+        if (self.ascii_only or bytes_mode) return self.scanRaw(input, start, limit);
+
+        // Non-bytes mode with a segment that can match >= 0x80 (e.g. `.` or `[^"]+`):
+        // check both stop-condition and non-ASCII bit in SIMD per 16B chunk.
+        const V = @Vector(16, u8);
+        const hi_bit: V = @splat(0x80);
+        const zero: V = @splat(0);
+        var p = start;
+        switch (self.accel) {
+            .neg1 => |b| {
+                const vb: V = @splat(b);
+                while (p + 16 <= limit) : (p += 16) {
+                    const c: V = input[p..][0..16].*;
+                    const stop_m: u16 = @bitCast(c == vb);
+                    const hi_m: u16 = @bitCast((c & hi_bit) != zero);
+                    if ((stop_m | hi_m) != 0) {
+                        if (@ctz(hi_m) < @ctz(stop_m)) return error.OnePassNonAscii;
+                        return p + @ctz(stop_m);
+                    }
+                }
+            },
+            .neg2 => |ab| {
+                const va: V = @splat(ab[0]);
+                const vb: V = @splat(ab[1]);
+                while (p + 16 <= limit) : (p += 16) {
+                    const c: V = input[p..][0..16].*;
+                    const stop_m: u16 = @bitCast((c == va) | (c == vb));
+                    const hi_m: u16 = @bitCast((c & hi_bit) != zero);
+                    if ((stop_m | hi_m) != 0) {
+                        if (@ctz(hi_m) < @ctz(stop_m)) return error.OnePassNonAscii;
+                        return p + @ctz(stop_m);
+                    }
+                }
+            },
+            .shufti => |sh| {
+                if (simd.has_shuffle) {
+                    while (p + 16 <= limit) : (p += 16) {
+                        const c: V = input[p..][0..16].*;
+                        const stop_m: u16 = ~sh.matchMask16(c);
+                        const hi_m: u16 = @bitCast((c & hi_bit) != zero);
+                        if ((stop_m | hi_m) != 0) {
+                            if (@ctz(hi_m) < @ctz(stop_m)) return error.OnePassNonAscii;
+                            return p + @ctz(stop_m);
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+        while (p < limit and self.table[input[p]]) : (p += 1) {
+            if (input[p] >= 0x80) return error.OnePassNonAscii;
+        }
+        return p;
+    }
 };
 
 pub const Plan = struct {
@@ -78,14 +220,10 @@ pub const Plan = struct {
 
         var pos = start;
         bounds[0] = pos;
-        for (self.segs, 0..) |seg, i| {
-            const mx = seg.max orelse std.math.maxInt(usize);
-            var cnt: usize = 0;
-            while (pos < input.len and seg.table[input[pos]] and cnt < mx) : (pos += 1) {
-                if (!self.bytes_mode and input[pos] >= 0x80) return NonAscii;
-                cnt += 1;
-            }
-            if (cnt < seg.min) return null;
+        for (self.segs, 0..) |*seg, i| {
+            const next_pos = try seg.scan(input, pos, self.bytes_mode);
+            if (next_pos - pos < seg.min) return null;
+            pos = next_pos;
             bounds[i + 1] = pos;
         }
 
@@ -106,14 +244,10 @@ pub const Plan = struct {
     /// Match end at `start` without building captures — for count/isMatch.
     pub fn matchEndAt(self: *const Plan, input: []const u8, start: usize) !?usize {
         var pos = start;
-        for (self.segs) |seg| {
-            const mx = seg.max orelse std.math.maxInt(usize);
-            var cnt: usize = 0;
-            while (pos < input.len and seg.table[input[pos]] and cnt < mx) : (pos += 1) {
-                if (!self.bytes_mode and input[pos] >= 0x80) return NonAscii;
-                cnt += 1;
-            }
-            if (cnt < seg.min) return null;
+        for (self.segs) |*seg| {
+            const next_pos = try seg.scan(input, pos, self.bytes_mode);
+            if (next_pos - pos < seg.min) return null;
+            pos = next_pos;
         }
         return pos;
     }
@@ -125,9 +259,7 @@ pub const Plan = struct {
     /// skip past the whole run. Otherwise advance by one. Always makes progress.
     pub fn nextScan(self: *const Plan, input: []const u8, scan: usize) usize {
         if (self.segs[0].max == null) {
-            const t0 = &self.segs[0].table;
-            var s = scan;
-            while (s < input.len and t0[input[s]]) s += 1;
+            const s = self.segs[0].scanRaw(input, scan, input.len);
             if (s > scan) return s;
         }
         return scan + 1;
@@ -173,11 +305,20 @@ const Builder = struct {
     }
 
     fn pushSegment(self: *Builder, table: [256]bool, min: usize, max: ?usize) !void {
+        var ascii_only = true;
+        for (128..256) |b| {
+            if (table[b]) {
+                ascii_only = false;
+                break;
+            }
+        }
         try self.segs.append(self.allocator, .{
             .table = table,
+            .accel = SegmentAccel.classify(&table),
             .min = min,
             .max = max,
             .variable = (max == null) or (max.? != min),
+            .ascii_only = ascii_only,
         });
     }
 

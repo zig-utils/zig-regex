@@ -269,7 +269,7 @@ pub const VM = struct {
         self.loop_chain.clearRetainingCapacity();
         var seed = try self.newThread(self.nfa.start_state, start_pos);
         self.applyStateStartCaptures(&seed, self.nfa.start_state, start_pos);
-        try self.addThreadInPriority(&current_threads, seed, start_pos, input, init_v.buf, init_v.gen);
+        _ = try self.addThreadInPriority(&current_threads, seed, start_pos, input, init_v.buf, init_v.gen);
 
         var pos = start_pos;
         while (pos <= input.len) {
@@ -278,6 +278,7 @@ pub const VM = struct {
             }
             const step_v = try self.nextVisitGen();
             self.loop_chain.clearRetainingCapacity();
+            var next_has_accept = false;
             var i: usize = 0;
             while (i < current_threads.items.len) : (i += 1) {
                 const thread = &current_threads.items[i];
@@ -303,19 +304,23 @@ pub const VM = struct {
                             transition.data.char_class.matches(c),
                         .anchor, .epsilon, .literal_assertion => false,
                     };
-                    if (!matches) continue;
+                    if (!matches or step_v.buf[transition.to] == step_v.gen) continue;
                     var moved = try self.cloneThread(thread.*);
                     moved.state = transition.to;
                     self.applyTransitionCaptures(&moved, transition, pos + 1);
-                    try self.addThreadInPriority(&next_threads, moved, pos + 1, input, step_v.buf, step_v.gen);
+                    if (try self.addThreadInPriority(&next_threads, moved, pos + 1, input, step_v.buf, step_v.gen)) {
+                        next_has_accept = true;
+                        break;
+                    }
                 }
+                if (next_has_accept) break;
             }
             if (pos >= input.len) break;
             // Unanchored single-pass: seed a fresh start at pos + 1 until a match is found.
-            if (!anchored and best_end == null) {
+            if (!anchored and best_end == null and !next_has_accept) {
                 var fresh = try self.newThread(self.nfa.start_state, pos + 1);
                 self.applyStateStartCaptures(&fresh, self.nfa.start_state, pos + 1);
-                try self.addThreadInPriority(&next_threads, fresh, pos + 1, input, step_v.buf, step_v.gen);
+                _ = try self.addThreadInPriority(&next_threads, fresh, pos + 1, input, step_v.buf, step_v.gen);
             }
             self.clearThreadList(&current_threads);
             const tmp = current_threads;
@@ -329,7 +334,7 @@ pub const VM = struct {
         return try self.buildMatchResult(input, best.start_pos, end, best);
     }
 
-    fn addThreadInPriority(self: *VM, list: *std.ArrayList(Thread), seed: Thread, pos: usize, input: []const u8, visited: []u32, gen: u32) !void {
+    fn addThreadInPriority(self: *VM, list: *std.ArrayList(Thread), seed: Thread, pos: usize, input: []const u8, visited: []u32, gen: u32) !bool {
         const base = self.dfs_stack.items.len;
         self.dfs_stack.append(self.allocator, .{ .thread = seed, .chain = no_link }) catch |err| {
             var owned = seed;
@@ -351,6 +356,18 @@ pub const VM = struct {
                 }
             }
             visited[id] = gen;
+
+            if (state.is_accepting) {
+                list.append(self.allocator, frame.thread) catch |err| {
+                    self.freeThread(&frame.thread);
+                    return err;
+                };
+                while (self.dfs_stack.items.len > base) {
+                    var dropped = self.dfs_stack.pop().?;
+                    self.freeThread(&dropped.thread);
+                }
+                return true;
+            }
 
             // Successors, pushed last-first so the preferred edge pops first.
             var t = state.transitions.items.len;
@@ -386,7 +403,7 @@ pub const VM = struct {
                 };
             }
 
-            if (state.is_accepting or hasConsuming(state)) {
+            if (hasConsuming(state)) {
                 list.append(self.allocator, frame.thread) catch |err| {
                     self.freeThread(&frame.thread);
                     return err;
@@ -395,6 +412,7 @@ pub const VM = struct {
                 self.freeThread(&frame.thread);
             }
         }
+        return false;
     }
 
     fn chainHas(self: *const VM, chain: u32, loop: u32) bool {

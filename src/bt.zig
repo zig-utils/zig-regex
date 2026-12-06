@@ -202,6 +202,99 @@ const Prefilter = union(enum) {
     table,
 };
 
+const max_set_accel = 32;
+
+const SetAccel = union(enum) {
+    bitmap,
+    all,
+    single: u8,
+    neg1: u8,
+    neg2: [2]u8,
+    neg3: [3]u8,
+    range: struct { lo: u8, span: u8 },
+    shufti: simd.Shufti,
+
+    fn classify(set: *const [32]u8) SetAccel {
+        var n_set: usize = 0;
+        var first_in: u8 = 0;
+        var last_in: u8 = 0;
+        var miss: [3]u8 = .{ 0, 0, 0 };
+        var n_miss: usize = 0;
+        var tbl: [256]bool = undefined;
+        for (0..256) |b| {
+            const has = setHas(set, @intCast(b));
+            tbl[b] = has;
+            if (has) {
+                if (n_set == 0) first_in = @intCast(b);
+                last_in = @intCast(b);
+                n_set += 1;
+            } else {
+                if (n_miss < 3) miss[n_miss] = @intCast(b);
+                n_miss += 1;
+            }
+        }
+        if (n_miss == 0) return .all;
+        if (n_set == 1) return .{ .single = first_in };
+        if (n_miss == 1) return .{ .neg1 = miss[0] };
+        if (n_miss == 2) return .{ .neg2 = .{ miss[0], miss[1] } };
+        if (n_miss == 3) return .{ .neg3 = miss };
+        if (n_set >= 2 and @as(usize, last_in) - @as(usize, first_in) + 1 == n_set) {
+            return .{ .range = .{ .lo = first_in, .span = last_in - first_in } };
+        }
+        if (simd.has_shuffle) {
+            if (simd.Shufti.build(&tbl)) |sh| return .{ .shufti = sh };
+        }
+        return .bitmap;
+    }
+
+    fn scanRun(self: *const SetAccel, s: *const [32]u8, input: []const u8, pos: usize, limit: usize) usize {
+        const end = pos + limit;
+        const V = @Vector(16, u8);
+        switch (self.*) {
+            .all => return limit,
+            .single => |b| {
+                const vb: V = @splat(b);
+                var p = pos;
+                while (p + 16 <= end) : (p += 16) {
+                    const miss = @as(V, input[p..][0..16].*) != vb;
+                    if (@reduce(.Or, miss)) return (p + @ctz(@as(u16, @bitCast(miss)))) - pos;
+                }
+                while (p < end and input[p] == b) : (p += 1) {}
+                return p - pos;
+            },
+            .neg1 => |b| {
+                const stop = std.mem.indexOfScalarPos(u8, input[0..end], pos, b) orelse end;
+                return stop - pos;
+            },
+            .neg2 => |ab| {
+                const stop = scanAny(2, input[0..end], pos, ab);
+                return stop - pos;
+            },
+            .neg3 => |abc| {
+                const stop = scanAny(3, input[0..end], pos, abc);
+                return stop - pos;
+            },
+            .range => |r| {
+                const vlo: V = @splat(r.lo);
+                const vspan: V = @splat(r.span);
+                var p = pos;
+                while (p + 16 <= end) : (p += 16) {
+                    const miss = (@as(V, input[p..][0..16].*) -% vlo) > vspan;
+                    if (@reduce(.Or, miss)) return (p + @ctz(@as(u16, @bitCast(miss)))) - pos;
+                }
+                while (p < end and (input[p] -% r.lo) <= r.span) : (p += 1) {}
+                return p - pos;
+            },
+            .shufti => |sh| return sh.skipWhile(input, pos, end) - pos,
+            .bitmap => {
+                var n: usize = 0;
+                while (n < limit and setHas(s, input[pos + n])) n += 1;
+                return n;
+            },
+        }
+    }
+};
+
 /// A compiled backtracking program: a view over its blob.
 pub const Program = struct {
     blob: []const u8,
@@ -214,6 +307,7 @@ pub const Program = struct {
     sets: []const u8,
     first_bytes: ?*const [32]u8,
     prefilter: Prefilter,
+    set_accel: [max_set_accel]SetAccel = @splat(.bitmap),
     anchored_start: bool,
     checksum: u32,
 
@@ -360,6 +454,14 @@ pub const Program = struct {
         return decodeInst(self.insts[@as(usize, pc) * inst_record ..][0..inst_record]);
     }
 
+    inline fn scanRep(self: *const Program, set_id: u32, input: []const u8, pos: usize, scan_limit: usize) usize {
+        const s = self.set(set_id);
+        if (set_id < max_set_accel) return self.set_accel[set_id].scanRun(s, input, pos, scan_limit);
+        var n: usize = 0;
+        while (n < scan_limit and setHas(s, input[pos + n])) n += 1;
+        return n;
+    }
+
     inline fn set(self: *const Program, index: u32) *const [32]u8 {
         return self.sets[@as(usize, index) * set_record ..][0..32];
     }
@@ -459,6 +561,42 @@ fn scanPair(pr: anytype, input: []const u8, pos: usize) usize {
     const bit20: V = @splat(0x20);
 
     var p = pos;
+    while (p + max_off + 64 <= input.len) : (p += 64) {
+        const h0 = blk: {
+            const c1: V = input[p + off1 ..][0..16].*;
+            const c2: V = input[p + off2 ..][0..16].*;
+            const m1 = if (pr.len1 == 1) (c1 == b1_0) else if (b1_ci) ((c1 | bit20) == b1_lo) else ((c1 == b1_0) | (c1 == b1_1));
+            const m2 = if (pr.len2 == 1) (c2 == b2_0) else if (b2_ci) ((c2 | bit20) == b2_lo) else ((c2 == b2_0) | (c2 == b2_1));
+            break :blk m1 & m2;
+        };
+        const h1 = blk: {
+            const c1: V = input[p + 16 + off1 ..][0..16].*;
+            const c2: V = input[p + 16 + off2 ..][0..16].*;
+            const m1 = if (pr.len1 == 1) (c1 == b1_0) else if (b1_ci) ((c1 | bit20) == b1_lo) else ((c1 == b1_0) | (c1 == b1_1));
+            const m2 = if (pr.len2 == 1) (c2 == b2_0) else if (b2_ci) ((c2 | bit20) == b2_lo) else ((c2 == b2_0) | (c2 == b2_1));
+            break :blk m1 & m2;
+        };
+        const h2 = blk: {
+            const c1: V = input[p + 32 + off1 ..][0..16].*;
+            const c2: V = input[p + 32 + off2 ..][0..16].*;
+            const m1 = if (pr.len1 == 1) (c1 == b1_0) else if (b1_ci) ((c1 | bit20) == b1_lo) else ((c1 == b1_0) | (c1 == b1_1));
+            const m2 = if (pr.len2 == 1) (c2 == b2_0) else if (b2_ci) ((c2 | bit20) == b2_lo) else ((c2 == b2_0) | (c2 == b2_1));
+            break :blk m1 & m2;
+        };
+        const h3 = blk: {
+            const c1: V = input[p + 48 + off1 ..][0..16].*;
+            const c2: V = input[p + 48 + off2 ..][0..16].*;
+            const m1 = if (pr.len1 == 1) (c1 == b1_0) else if (b1_ci) ((c1 | bit20) == b1_lo) else ((c1 == b1_0) | (c1 == b1_1));
+            const m2 = if (pr.len2 == 1) (c2 == b2_0) else if (b2_ci) ((c2 | bit20) == b2_lo) else ((c2 == b2_0) | (c2 == b2_1));
+            break :blk m1 & m2;
+        };
+        if (@reduce(.Or, h0 | h1 | h2 | h3)) {
+            if (@reduce(.Or, h0)) return p + @ctz(@as(u16, @bitCast(h0)));
+            if (@reduce(.Or, h1)) return p + 16 + @ctz(@as(u16, @bitCast(h1)));
+            if (@reduce(.Or, h2)) return p + 32 + @ctz(@as(u16, @bitCast(h2)));
+            return p + 48 + @ctz(@as(u16, @bitCast(h3)));
+        }
+    }
     while (p + max_off + 16 <= input.len) : (p += 16) {
         const c1: V = input[p + off1 ..][0..16].*;
         const c2: V = input[p + off2 ..][0..16].*;
@@ -578,6 +716,10 @@ fn view(blob: []const u8) Program {
         .checksum = readU32(blob, off_checksum),
     };
 
+    for (0..@min(set_count, max_set_accel)) |k| {
+        p.set_accel[k] = SetAccel.classify(p.set(@intCast(k)));
+    }
+
     // Walk the deterministic prefix of the bytecode to detect leading `\A` /
     // non-multiline `^` (anchored_start) and leading 2-byte literal prefixes.
     {
@@ -593,7 +735,11 @@ fn view(blob: []const u8) Program {
         while (pc < inst_count and steps < 64) : (steps += 1) {
             const i = p.inst(pc);
             switch (i.op) {
-                .save, .atomic, .cinit => pc += 1,
+                .save, .close, .atomic, .atomic_end, .cinit => pc += 1,
+                .look => {
+                    if (i.a <= pc) break;
+                    pc = i.a;
+                },
                 .jmp => pc = i.a,
                 .assert => {
                     if (byte_off == 0) {
@@ -1379,8 +1525,7 @@ pub const Scratch = struct {
                     const avail = self.step_budget - self.steps;
                     if (i.flags & flag_lazy == 0) {
                         const scan_limit: usize = @intCast(@min(@as(u64, max), avail));
-                        var n: usize = 0;
-                        while (n < scan_limit and setHas(s, input[pos + n])) n += 1;
+                        const n = p.scanRep(i.a, input, pos, scan_limit);
                         try self.charge(n);
                         if (n == scan_limit and n < max and setHas(s, input[pos + n])) return error.BudgetExceeded;
                         if (n < i.b) break :blk false;
@@ -1389,8 +1534,7 @@ pub const Scratch = struct {
                     } else {
                         if (i.b > max) break :blk false;
                         const scan_limit: usize = @intCast(@min(@as(u64, i.b), avail));
-                        var n: usize = 0;
-                        while (n < scan_limit and setHas(s, input[pos + n])) n += 1;
+                        const n = p.scanRep(i.a, input, pos, scan_limit);
                         try self.charge(n);
                         if (n == scan_limit and n < i.b and setHas(s, input[pos + n])) return error.BudgetExceeded;
                         if (n < i.b) break :blk false;
