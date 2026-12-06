@@ -506,11 +506,11 @@ pub const Optimizer = struct {
     }
 
     fn isStartAnchor(node: *ast.Node) bool {
-        return node.node_type == .anchor and node.data.anchor == .start_line;
+        return node.node_type == .anchor and (node.data.anchor == .start_line or node.data.anchor == .start_text);
     }
 
     fn isEndAnchor(node: *ast.Node) bool {
-        return node.node_type == .anchor and node.data.anchor == .end_line;
+        return node.node_type == .anchor and (node.data.anchor == .end_line or node.data.anchor == .end_text);
     }
 
     fn stripLeadingStart(node: *ast.Node) ?*ast.Node {
@@ -543,6 +543,7 @@ pub const Optimizer = struct {
         }
         if (stripLeadingStart(node)) |without_start| {
             if (stripTrailingEnd(without_start)) |core| return core;
+            return without_start;
         }
         return null;
     }

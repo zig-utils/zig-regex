@@ -172,11 +172,35 @@ const Analyzer = struct {
         return .unknown;
     }
 
+    fn classSet(self: *Analyzer, cs: *const ast.Node.ClassSet, fold: bool) anyerror!Info {
+        if (cs.negated or cs.op != .union_) return .unknown;
+        if (cs.items.len == 1) {
+            return switch (cs.items[0]) {
+                .range => |r| if (r.lo == r.hi and r.lo < 0x80) self.literal(@intCast(r.lo), fold) else .unknown,
+                .nested => |sub| self.classSet(sub, fold),
+                else => .unknown,
+            };
+        }
+        if (cs.items.len == 2 and cs.items[0] == .range and cs.items[1] == .range) {
+            const r0 = cs.items[0].range;
+            const r1 = cs.items[1].range;
+            if (r0.lo == r0.hi and r1.lo == r1.hi and r0.lo < 0x80 and r1.lo < 0x80) {
+                const c0: u8 = @intCast(r0.lo);
+                const c1: u8 = @intCast(r1.lo);
+                if (std.ascii.isAlphabetic(c0) and std.ascii.toLower(c0) == std.ascii.toLower(c1)) {
+                    return self.literal(c0, true);
+                }
+            }
+        }
+        return .unknown;
+    }
+
     fn analyze(self: *Analyzer, node: *ast.Node, fold: bool) anyerror!Info {
         return switch (node.node_type) {
             .literal => self.literal(node.data.literal, fold),
             .char_class => self.charClass(node.data.char_class, fold),
-            .any, .class_set, .unicode_property, .backref => .unknown,
+            .class_set => self.classSet(node.data.class_set, fold),
+            .any, .unicode_property, .backref => .unknown,
             .anchor, .empty, .lookahead, .lookbehind => .empty,
             .group => blk: {
                 const g = node.data.group;
