@@ -226,3 +226,67 @@ test "bt: corrupted blobs fail to load or match without faulting" {
     }
     try testing.expect(loaded > 20);
 }
+
+test "bt: undo-frame elision, anchored_start, cloop firstBytes, and SIMD prefilters" {
+    const gpa = testing.allocator;
+
+    // 1. `(?:ab){9000}` pushes zero choice frames so undo-frame elision avoids StackExhausted.
+    {
+        var p = try bt.Program.compile(gpa, "(?:ab){9000}", .{ .bytes = true });
+        defer p.deinit(gpa);
+        var scratch = try bt.Scratch.init(gpa, &p);
+        defer scratch.deinit(gpa);
+        const input = try gpa.alloc(u8, 18000);
+        defer gpa.free(input);
+        for (0..9000) |k| {
+            input[2 * k] = 'a';
+            input[2 * k + 1] = 'b';
+        }
+        const m = (try p.find(&scratch, input)).?;
+        try testing.expectEqual(@as(usize, 0), m.start);
+        try testing.expectEqual(@as(usize, 18000), m.end);
+    }
+
+    // 2. Leading `^` (non-multiline) short-circuits at offset 0 without scanning the haystack.
+    {
+        var p = try bt.Program.compile(gpa, "^foo(?=bar)", .{ .bytes = true });
+        defer p.deinit(gpa);
+        var scratch = try bt.Scratch.init(gpa, &p);
+        defer scratch.deinit(gpa);
+        var hay: [4096]u8 = @splat('x');
+        @memcpy(hay[2000..2006], "foobar");
+        try testing.expect((try p.find(&scratch, &hay)) == null);
+        try testing.expect(scratch.steps < 16);
+    }
+
+    // 3. Non-nullable `.cloop` with min > 0 preserves first_bytes prefilter.
+    {
+        var p = try bt.Program.compile(gpa, "((?:a|b){2,4})c\\1", .{ .bytes = true });
+        defer p.deinit(gpa);
+        try testing.expect(p.first_bytes != null);
+        var scratch = try bt.Scratch.init(gpa, &p);
+        defer scratch.deinit(gpa);
+        const m = (try p.find(&scratch, "zzzz abcab zzzz")).?;
+        try testing.expectEqual(@as(usize, 5), m.start);
+        try testing.expectEqual(@as(usize, 10), m.end);
+    }
+
+    // 4. Case-insensitive 2-byte SIMD pair prefilter and shufti prefilter.
+    {
+        var p1 = try bt.Program.compile(gpa, "union(?=\\s+select)", .{ .bytes = true, .case_insensitive = true });
+        defer p1.deinit(gpa);
+        var s1 = try bt.Scratch.init(gpa, &p1);
+        defer s1.deinit(gpa);
+        const m1 = (try p1.find(&s1, "xxxx xxxx xxxx xxxx UNION   SELECT 1")).?;
+        try testing.expectEqual(@as(usize, 20), m1.start);
+        try testing.expectEqual(@as(usize, 25), m1.end);
+
+        var p2 = try bt.Program.compile(gpa, "[a-f](?=\\d+)", .{ .bytes = true });
+        defer p2.deinit(gpa);
+        var s2 = try bt.Scratch.init(gpa, &p2);
+        defer s2.deinit(gpa);
+        const m2 = (try p2.find(&s2, "xxxxxxxxxxxxxxxxxxxx c123")).?;
+        try testing.expectEqual(@as(usize, 21), m2.start);
+        try testing.expectEqual(@as(usize, 22), m2.end);
+    }
+}

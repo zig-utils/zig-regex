@@ -34,6 +34,7 @@ const ast = @import("ast.zig");
 const common = @import("common.zig");
 const program = @import("program.zig");
 const regex_mod = @import("regex.zig");
+const simd = @import("literals/simd.zig");
 
 pub const Span = program.Span;
 pub const LoadError = program.LoadError;
@@ -188,6 +189,19 @@ fn checksumOf(blob: []const u8) u32 {
 // ---------------------------------------------------------------------------
 // Program
 
+/// Prefilter strategy derived in `view()` from `first_bytes` and leading `.set` ops.
+const Prefilter = union(enum) {
+    none,
+    /// Two leading `.set` offsets with <= 2 bytes each (e.g. `union(?=\s+select)`).
+    pair: struct { off1: u8, bytes1: [2]u8, len1: u8, off2: u8, bytes2: [2]u8, len2: u8 },
+    /// 1..3 possible starting bytes (SIMD memchr / indexOfAny).
+    bytes: struct { buf: [3]u8, len: u8 },
+    /// Nibble-shuffle SIMD filter for 4..64 starting bytes.
+    shufti: struct { lo: simd.V16, hi: simd.V16 },
+    /// General 256-bit bitmap table.
+    table,
+};
+
 /// A compiled backtracking program: a view over its blob.
 pub const Program = struct {
     blob: []const u8,
@@ -199,8 +213,8 @@ pub const Program = struct {
     insts: []const u8,
     sets: []const u8,
     first_bytes: ?*const [32]u8,
-    /// The only byte a match can start with, when there is exactly one.
-    first_byte: ?u8,
+    prefilter: Prefilter,
+    anchored_start: bool,
     checksum: u32,
 
     /// Compile `pattern` (byte mode, see the module docs).
@@ -258,16 +272,19 @@ pub const Program = struct {
             return error.ScratchTooSmall;
         scratch.steps = 0;
         if (start > input.len) return null;
+        if (self.anchored_start) {
+            if (start > 0) return null;
+            if (try scratch.run(self, input, 0)) |end| return .{ .start = 0, .end = end };
+            return null;
+        }
         var pos = start;
         while (pos <= input.len) {
-            if (self.first_bytes) |fb| {
+            if (self.prefilter != .none) {
                 // Skip to a byte a match can start with, reading no further
                 // than the budget allows.
                 const from = pos;
                 const limit = pos + @min(input.len - pos, scratch.step_budget - scratch.steps);
-                if (self.first_byte) |b| {
-                    pos = std.mem.indexOfScalarPos(u8, input[0..limit], pos, b) orelse limit;
-                } else while (pos < limit and !setHas(fb, input[pos])) pos += 1;
+                pos = self.nextCandidate(input[0..limit], pos);
                 scratch.steps += pos - from;
                 if (pos == limit and limit < input.len) return error.BudgetExceeded;
                 if (pos == input.len) return null;
@@ -276,6 +293,25 @@ pub const Program = struct {
             pos += 1;
         }
         return null;
+    }
+
+    fn nextCandidate(self: *const Program, input: []const u8, pos: usize) usize {
+        switch (self.prefilter) {
+            .none => return pos,
+            .pair => |pr| return scanPair(pr, input, pos),
+            .bytes => |b| return switch (b.len) {
+                1 => std.mem.indexOfScalarPos(u8, input, pos, b.buf[0]) orelse input.len,
+                2 => scanAny(2, input, pos, b.buf[0..2].*),
+                else => scanAny(3, input, pos, b.buf),
+            },
+            .shufti => |sh| return scanShufti(sh.lo, sh.hi, input, pos),
+            .table => {
+                const fb = self.first_bytes.?;
+                var i = pos;
+                while (i < input.len and !setHas(fb, input[i])) i += 1;
+                return i;
+            },
+        }
     }
 
     pub fn iterator(self: *const Program, scratch: *Scratch, input: []const u8) Iterator {
@@ -340,6 +376,189 @@ fn decodeInst(rec: *const [inst_record]u8) Inst {
     };
 }
 
+fn scanAny(comptime n: usize, hay: []const u8, pos: usize, needles: [n]u8) usize {
+    const V = @Vector(16, u8);
+    var i = pos;
+    if (n == 2 and (needles[0] ^ needles[1]) == 0x20) {
+        const bit20: V = @splat(0x20);
+        const lower: V = @splat(needles[0] | 0x20);
+        while (i + 64 <= hay.len) : (i += 64) {
+            const c0: V = hay[i..][0..16].*;
+            const c1: V = hay[i + 16 ..][0..16].*;
+            const c2: V = hay[i + 32 ..][0..16].*;
+            const c3: V = hay[i + 48 ..][0..16].*;
+            const h0 = (c0 | bit20) == lower;
+            const h1 = (c1 | bit20) == lower;
+            const h2 = (c2 | bit20) == lower;
+            const h3 = (c3 | bit20) == lower;
+            if (@reduce(.Or, h0 | h1 | h2 | h3)) {
+                if (@reduce(.Or, h0)) return i + @ctz(@as(u16, @bitCast(h0)));
+                if (@reduce(.Or, h1)) return i + 16 + @ctz(@as(u16, @bitCast(h1)));
+                if (@reduce(.Or, h2)) return i + 32 + @ctz(@as(u16, @bitCast(h2)));
+                return i + 48 + @ctz(@as(u16, @bitCast(h3)));
+            }
+        }
+        while (i + 16 <= hay.len) : (i += 16) {
+            const chunk: V = hay[i..][0..16].*;
+            const hit = (chunk | bit20) == lower;
+            if (@reduce(.Or, hit)) return i + @ctz(@as(u16, @bitCast(hit)));
+        }
+    } else {
+        while (i + 64 <= hay.len) : (i += 64) {
+            const c0: V = hay[i..][0..16].*;
+            const c1: V = hay[i + 16 ..][0..16].*;
+            const c2: V = hay[i + 32 ..][0..16].*;
+            const c3: V = hay[i + 48 ..][0..16].*;
+            var h0 = c0 == @as(V, @splat(needles[0]));
+            var h1 = c1 == @as(V, @splat(needles[0]));
+            var h2 = c2 == @as(V, @splat(needles[0]));
+            var h3 = c3 == @as(V, @splat(needles[0]));
+            inline for (needles[1..]) |b| {
+                const vb: V = @splat(b);
+                h0 = h0 | (c0 == vb);
+                h1 = h1 | (c1 == vb);
+                h2 = h2 | (c2 == vb);
+                h3 = h3 | (c3 == vb);
+            }
+            if (@reduce(.Or, h0 | h1 | h2 | h3)) {
+                if (@reduce(.Or, h0)) return i + @ctz(@as(u16, @bitCast(h0)));
+                if (@reduce(.Or, h1)) return i + 16 + @ctz(@as(u16, @bitCast(h1)));
+                if (@reduce(.Or, h2)) return i + 32 + @ctz(@as(u16, @bitCast(h2)));
+                return i + 48 + @ctz(@as(u16, @bitCast(h3)));
+            }
+        }
+        while (i + 16 <= hay.len) : (i += 16) {
+            const chunk: V = hay[i..][0..16].*;
+            var hit = chunk == @as(V, @splat(needles[0]));
+            inline for (needles[1..]) |b| hit = hit | (chunk == @as(V, @splat(b)));
+            if (@reduce(.Or, hit)) return i + @ctz(@as(u16, @bitCast(hit)));
+        }
+    }
+    while (i < hay.len) : (i += 1) {
+        inline for (needles) |b| if (hay[i] == b) return i;
+    }
+    return hay.len;
+}
+
+fn scanPair(pr: anytype, input: []const u8, pos: usize) usize {
+    const off1: usize = pr.off1;
+    const off2: usize = pr.off2;
+    const max_off = @max(off1, off2);
+    if (pos + max_off >= input.len) return input.len;
+
+    const V = @Vector(16, u8);
+    const b1_0: V = @splat(pr.bytes1[0]);
+    const b1_1: V = @splat(if (pr.len1 == 2) pr.bytes1[1] else pr.bytes1[0]);
+    const b1_ci = pr.len1 == 2 and (pr.bytes1[0] ^ pr.bytes1[1]) == 0x20;
+    const b1_lo: V = @splat(pr.bytes1[0] | 0x20);
+
+    const b2_0: V = @splat(pr.bytes2[0]);
+    const b2_1: V = @splat(if (pr.len2 == 2) pr.bytes2[1] else pr.bytes2[0]);
+    const b2_ci = pr.len2 == 2 and (pr.bytes2[0] ^ pr.bytes2[1]) == 0x20;
+    const b2_lo: V = @splat(pr.bytes2[0] | 0x20);
+    const bit20: V = @splat(0x20);
+
+    var p = pos;
+    while (p + max_off + 16 <= input.len) : (p += 16) {
+        const c1: V = input[p + off1 ..][0..16].*;
+        const c2: V = input[p + off2 ..][0..16].*;
+        const m1 = if (pr.len1 == 1) (c1 == b1_0) else if (b1_ci) ((c1 | bit20) == b1_lo) else ((c1 == b1_0) | (c1 == b1_1));
+        const m2 = if (pr.len2 == 1) (c2 == b2_0) else if (b2_ci) ((c2 | bit20) == b2_lo) else ((c2 == b2_0) | (c2 == b2_1));
+        const hit = m1 & m2;
+        if (@reduce(.Or, hit)) return p + @ctz(@as(u16, @bitCast(hit)));
+    }
+    while (p + max_off < input.len) : (p += 1) {
+        const c1 = input[p + off1];
+        const c2 = input[p + off2];
+        const ok1 = c1 == pr.bytes1[0] or (pr.len1 == 2 and c1 == pr.bytes1[1]);
+        const ok2 = c2 == pr.bytes2[0] or (pr.len2 == 2 and c2 == pr.bytes2[1]);
+        if (ok1 and ok2) return p;
+    }
+    return input.len;
+}
+
+fn scanShufti(lo: simd.V16, hi: simd.V16, hay: []const u8, pos: usize) usize {
+    const lo_t: [16]u8 = lo;
+    const hi_t: [16]u8 = hi;
+    var i = pos;
+    if (simd.has_shuffle) {
+        const fifteen: simd.V16 = @splat(15);
+        const four: @Vector(16, u3) = @splat(4);
+        while (i + 64 <= hay.len) : (i += 64) {
+            const c0: simd.V16 = hay[i..][0..16].*;
+            const c1: simd.V16 = hay[i + 16 ..][0..16].*;
+            const c2: simd.V16 = hay[i + 32 ..][0..16].*;
+            const c3: simd.V16 = hay[i + 48 ..][0..16].*;
+            const r0 = simd.lookup16(lo, c0 & fifteen) & simd.lookup16(hi, c0 >> four);
+            const r1 = simd.lookup16(lo, c1 & fifteen) & simd.lookup16(hi, c1 >> four);
+            const r2 = simd.lookup16(lo, c2 & fifteen) & simd.lookup16(hi, c2 >> four);
+            const r3 = simd.lookup16(lo, c3 & fifteen) & simd.lookup16(hi, c3 >> four);
+            if (@reduce(.Or, r0 | r1 | r2 | r3) != 0) {
+                if (@reduce(.Or, r0) != 0) return i + @ctz(simd.nonzeroMask(16, r0));
+                if (@reduce(.Or, r1) != 0) return i + 16 + @ctz(simd.nonzeroMask(16, r1));
+                if (@reduce(.Or, r2) != 0) return i + 32 + @ctz(simd.nonzeroMask(16, r2));
+                return i + 48 + @ctz(simd.nonzeroMask(16, r3));
+            }
+        }
+        while (i + 16 <= hay.len) : (i += 16) {
+            const chunk: simd.V16 = hay[i..][0..16].*;
+            const r = simd.lookup16(lo, chunk & fifteen) & simd.lookup16(hi, chunk >> four);
+            if (@reduce(.Or, r) != 0) return i + @ctz(simd.nonzeroMask(16, r));
+        }
+    }
+    while (i < hay.len) : (i += 1) {
+        const b = hay[i];
+        if (lo_t[b & 15] & hi_t[b >> 4] != 0) return i;
+    }
+    return hay.len;
+}
+
+fn buildShufti(fb: *const [32]u8) ?struct { lo: simd.V16, hi: simd.V16 } {
+    if (!simd.has_shuffle) return null;
+    // Group low-nibble masks by high nibble; up to 8 distinct nonzero groups fit in 8 bitplanes.
+    var groups: [8]u16 = @splat(0);
+    var group_count: usize = 0;
+    var lo: [16]u8 = @splat(0);
+    var hi: [16]u8 = @splat(0);
+    for (0..16) |h| {
+        const mask: u16 = @as(u16, fb[2 * h]) | (@as(u16, fb[2 * h + 1]) << 8);
+        if (mask == 0) continue;
+        var slot: ?usize = null;
+        for (groups[0..group_count], 0..) |g, idx| {
+            if (g == mask) {
+                slot = idx;
+                break;
+            }
+        }
+        const bit_idx = slot orelse blk: {
+            if (group_count == 8) return null;
+            const idx = group_count;
+            groups[idx] = mask;
+            group_count += 1;
+            const bit: u8 = @as(u8, 1) << @intCast(idx);
+            var m = mask;
+            while (m != 0) : (m &= m - 1) lo[@ctz(m)] |= bit;
+            break :blk idx;
+        };
+        hi[h] |= @as(u8, 1) << @intCast(bit_idx);
+    }
+    if (group_count == 0) return null;
+    return .{ .lo = lo, .hi = hi };
+}
+
+fn extractSmallSet(set: *const [32]u8, out: *[2]u8) u8 {
+    var count: u8 = 0;
+    for (set, 0..) |byte, k| {
+        var b = byte;
+        while (b != 0) : (b &= b - 1) {
+            if (count == 2) return 0;
+            out[count] = @intCast(k * 8 + @ctz(b));
+            count += 1;
+        }
+    }
+    return count;
+}
+
 fn view(blob: []const u8) Program {
     const flags = readU32(blob, off_flags);
     const inst_count = readU32(blob, off_insts_count);
@@ -354,15 +573,97 @@ fn view(blob: []const u8) Program {
         .insts = blob[readU32(blob, off_insts)..][0 .. @as(usize, inst_count) * inst_record],
         .sets = blob[readU32(blob, off_sets)..][0 .. @as(usize, set_count) * set_record],
         .first_bytes = if (flags & bf_first_bytes != 0) blob[readU32(blob, off_first)..][0..32] else null,
-        .first_byte = null,
+        .prefilter = .none,
+        .anchored_start = false,
         .checksum = readU32(blob, off_checksum),
     };
-    if (p.first_bytes) |fb| {
-        var members: usize = 0;
-        for (fb) |byte| members += @popCount(byte);
-        if (members == 1) for (fb, 0..) |byte, k| {
-            if (byte != 0) p.first_byte = @intCast(k * 8 + @ctz(byte));
-        };
+
+    // Walk the deterministic prefix of the bytecode to detect leading `\A` /
+    // non-multiline `^` (anchored_start) and leading 2-byte literal prefixes.
+    {
+        var pc: u32 = 0;
+        var steps: usize = 0;
+        var byte_off: u8 = 0;
+        var p1_off: ?u8 = null;
+        var p1_bytes: [2]u8 = .{ 0, 0 };
+        var p1_len: u8 = 0;
+        var p2_off: ?u8 = null;
+        var p2_bytes: [2]u8 = .{ 0, 0 };
+        var p2_len: u8 = 0;
+        while (pc < inst_count and steps < 64) : (steps += 1) {
+            const i = p.inst(pc);
+            switch (i.op) {
+                .save, .atomic, .cinit => pc += 1,
+                .jmp => pc = i.a,
+                .assert => {
+                    if (byte_off == 0) {
+                        const a: program.Assertion = @fromBackingInt(@intCast(i.a));
+                        if (a == .start_text or (a == .start_line and i.flags & flag_multiline == 0)) {
+                            p.anchored_start = true;
+                            break;
+                        }
+                    }
+                    pc += 1;
+                },
+                .set => {
+                    var buf: [2]u8 = undefined;
+                    const len = extractSmallSet(p.set(i.a), &buf);
+                    if (len > 0) {
+                        if (p1_off == null) {
+                            p1_off = byte_off;
+                            p1_bytes = buf;
+                            p1_len = len;
+                        } else if (p2_off == null) {
+                            p2_off = byte_off;
+                            p2_bytes = buf;
+                            p2_len = len;
+                        } else if (len == 1 and p2_len == 2) {
+                            // Prefer an exact single-byte second anchor over a 2-byte one.
+                            p2_off = byte_off;
+                            p2_bytes = buf;
+                            p2_len = len;
+                        }
+                    }
+                    if (byte_off == 15) break;
+                    byte_off += 1;
+                    pc += 1;
+                },
+                else => break,
+            }
+        }
+        if (!p.anchored_start) {
+            if (p1_off != null and p2_off != null) {
+                p.prefilter = .{ .pair = .{
+                    .off1 = p1_off.?,
+                    .bytes1 = p1_bytes,
+                    .len1 = p1_len,
+                    .off2 = p2_off.?,
+                    .bytes2 = p2_bytes,
+                    .len2 = p2_len,
+                } };
+            }
+        }
+    }
+
+    if (!p.anchored_start and p.prefilter == .none) {
+        if (p.first_bytes) |fb| {
+            var members: usize = 0;
+            var small: [3]u8 = .{ 0, 0, 0 };
+            for (fb, 0..) |byte, k| {
+                var b = byte;
+                while (b != 0) : (b &= b - 1) {
+                    if (members < 3) small[members] = @intCast(k * 8 + @ctz(b));
+                    members += 1;
+                }
+            }
+            if (members >= 1 and members <= 3) {
+                p.prefilter = .{ .bytes = .{ .buf = small, .len = @intCast(members) } };
+            } else if (buildShufti(fb)) |sh| {
+                p.prefilter = .{ .shufti = .{ .lo = sh.lo, .hi = sh.hi } };
+            } else if (members > 0) {
+                p.prefilter = .table;
+            }
+        }
     }
     return p;
 }
@@ -841,6 +1142,36 @@ fn build(allocator: std.mem.Allocator, tree: *ast.AST, flags: common.CompileFlag
     return blob;
 }
 
+/// Whether a `.cloop` body starting at `body_pc` can reach `.cnext` (or exit)
+/// without consuming any byte. Conservative: returns true on backrefs or nested
+/// nullable loops.
+fn cloopBodyNullable(allocator: std.mem.Allocator, insts: []const Inst, loop_pc: u32) !bool {
+    const exit_pc = insts[loop_pc].d;
+    var seen = try std.DynamicBitSetUnmanaged.initEmpty(allocator, insts.len);
+    defer seen.deinit(allocator);
+    var work: std.ArrayList(u32) = .empty;
+    defer work.deinit(allocator);
+    try work.append(allocator, loop_pc + 1);
+    while (work.pop()) |pc| {
+        if (pc >= exit_pc) return true;
+        if (seen.isSet(pc)) continue;
+        seen.set(pc);
+        const i = insts[pc];
+        switch (i.op) {
+            .set => {},
+            .rep => if (i.b == 0) try work.append(allocator, pc + 1),
+            .split => try work.appendSlice(allocator, &.{ i.a, i.b }),
+            .jmp => try work.append(allocator, i.a),
+            .save, .close, .assert, .cinit, .cstart, .atomic, .atomic_end, .look_end => try work.append(allocator, pc + 1),
+            .cloop => try work.appendSlice(allocator, &.{ pc + 1, i.d }),
+            .cnext => if (i.b == loop_pc) return true else try work.append(allocator, i.b),
+            .look => try work.append(allocator, i.a),
+            .backref, .match => return true,
+        }
+    }
+    return false;
+}
+
 /// The bytes a match can start with, following the code from its start
 /// (assertions and lookarounds taken to pass, which only widens the set),
 /// or null when a match can be empty, can start with a backreference, or
@@ -867,9 +1198,13 @@ fn firstBytes(allocator: std.mem.Allocator, insts: []const Inst, sets: []const [
             .split => try work.appendSlice(allocator, &.{ i.a, i.b }),
             .jmp => try work.append(allocator, i.a),
             .save, .close, .assert, .cinit, .cstart, .atomic, .atomic_end, .look_end => try work.append(allocator, pc + 1),
-            // The exit is reachable even with a minimum: the body's
-            // iterations may all match empty.
-            .cloop => try work.appendSlice(allocator, &.{ pc + 1, i.d }),
+            // Only follow the loop exit when min == 0 or the body can match empty.
+            .cloop => {
+                try work.append(allocator, pc + 1);
+                if (i.b == 0 or try cloopBodyNullable(allocator, insts, pc)) {
+                    try work.append(allocator, i.d);
+                }
+            },
             .cnext => try work.append(allocator, i.b),
             .look => try work.append(allocator, i.a),
             .backref, .match => return null,
@@ -897,8 +1232,8 @@ pub const Capacity = struct {
 const FrameKind = enum(u32) {
     choice,
     undo_slot,
-    undo_count,
-    undo_start,
+    undo_pair,
+    undo_counter,
     rep_greedy,
     rep_lazy,
     look,
@@ -906,7 +1241,7 @@ const FrameKind = enum(u32) {
     atomic,
 
     fn isUndo(self: FrameKind) bool {
-        return self == .undo_slot or self == .undo_count or self == .undo_start;
+        return self == .undo_slot or self == .undo_pair or self == .undo_counter;
     }
 };
 
@@ -993,8 +1328,13 @@ pub const Scratch = struct {
     }
 
     /// Remove every frame above `marker`, and the marker, except the undo
-    /// records, which later backtracking still needs.
+    /// records, which later backtracking still needs. When `marker == 0` no
+    /// choice exists beneath it, so undo records are dead too.
     fn cut(self: *Scratch, sp: *usize, marker: usize) void {
+        if (marker == 0) {
+            sp.* = 0;
+            return;
+        }
         var w = marker;
         for (self.frames[marker + 1 .. sp.*]) |f| {
             if (f.kind.isUndo()) {
@@ -1065,15 +1405,14 @@ pub const Scratch = struct {
                     break :blk true;
                 },
                 .save => blk: {
-                    try self.push(&sp, .{ .kind = .undo_slot, .a = i.a, .b = self.slots[i.a], .c = 0 });
+                    if (sp > 0) try self.push(&sp, .{ .kind = .undo_slot, .a = i.a, .b = self.slots[i.a], .c = 0 });
                     self.slots[i.a] = pos;
                     pc += 1;
                     break :blk true;
                 },
                 .close => blk: {
                     const base = 3 * i.a;
-                    try self.push(&sp, .{ .kind = .undo_slot, .a = base, .b = self.slots[base], .c = 0 });
-                    try self.push(&sp, .{ .kind = .undo_slot, .a = base + 1, .b = self.slots[base + 1], .c = 0 });
+                    if (sp > 0) try self.push(&sp, .{ .kind = .undo_pair, .a = base, .b = self.slots[base], .c = self.slots[base + 1] });
                     self.slots[base] = self.slots[base + 2];
                     self.slots[base + 1] = pos;
                     pc += 1;
@@ -1101,8 +1440,7 @@ pub const Scratch = struct {
                 },
                 .cinit => blk: {
                     const c = &self.counters[i.a];
-                    try self.push(&sp, .{ .kind = .undo_count, .a = i.a, .b = c.count, .c = 0 });
-                    try self.push(&sp, .{ .kind = .undo_start, .a = i.a, .b = c.start, .c = 0 });
+                    if (sp > 0) try self.push(&sp, .{ .kind = .undo_counter, .a = i.a, .b = c.count, .c = c.start });
                     c.* = .{ .count = 0, .start = unset };
                     pc += 1;
                     break :blk true;
@@ -1129,14 +1467,14 @@ pub const Scratch = struct {
                 },
                 .cstart => blk: {
                     const c = &self.counters[i.a];
-                    try self.push(&sp, .{ .kind = .undo_start, .a = i.a, .b = c.start, .c = 0 });
+                    if (sp > 0) try self.push(&sp, .{ .kind = .undo_counter, .a = i.a, .b = c.count, .c = c.start });
                     c.start = pos;
                     pc += 1;
                     break :blk true;
                 },
                 .cnext => blk: {
                     const c = &self.counters[i.a];
-                    try self.push(&sp, .{ .kind = .undo_count, .a = i.a, .b = c.count, .c = 0 });
+                    if (sp > 0) try self.push(&sp, .{ .kind = .undo_counter, .a = i.a, .b = c.count, .c = c.start });
                     c.count +|= 1;
                     pc = i.b;
                     break :blk true;
@@ -1190,8 +1528,11 @@ pub const Scratch = struct {
                         break :resume_loop;
                     },
                     .undo_slot => self.slots[f.a] = f.b,
-                    .undo_count => self.counters[f.a].count = f.b,
-                    .undo_start => self.counters[f.a].start = f.b,
+                    .undo_pair => {
+                        self.slots[f.a] = f.b;
+                        self.slots[f.a + 1] = f.c;
+                    },
+                    .undo_counter => self.counters[f.a] = .{ .count = f.b, .start = f.c },
                     .rep_greedy => {
                         // Give back one byte; the frame stays while more can go.
                         const next = f.b - 1;
