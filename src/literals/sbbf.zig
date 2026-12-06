@@ -180,6 +180,7 @@ pub const Sbbf = struct {
 /// The false-positive rate of a split-block filter with `n` keys spread
 /// uniformly over `blocks` blocks.
 pub fn theoreticalFpr(n: u64, blocks: usize) f64 {
+    if (blocks == 0) return if (n == 0) 0.0 else 1.0;
     const lambda = @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(blocks));
     if (lambda > 500) return 1.0;
     // Sum the Poisson mixture until the tail is negligible.
@@ -422,4 +423,9 @@ test "serialised filter loads and probes identically" {
     }
     copy[4] = 9;
     try testing.expectError(error.UnsupportedVersion, Sbbf.load(copy));
+}
+
+test "theoreticalFpr handles zero blocks without NaN" {
+    try testing.expectEqual(@as(f64, 0.0), theoreticalFpr(0, 0));
+    try testing.expectEqual(@as(f64, 1.0), theoreticalFpr(5, 0));
 }

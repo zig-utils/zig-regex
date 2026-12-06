@@ -63,7 +63,7 @@ pub inline fn lookup16(table: V16, idx: V16) V16 {
 /// Look up each byte of the `W`-byte vector `idx` (each below 16) in `table`.
 /// `W` must be a multiple of 16.
 pub inline fn lookup(comptime W: usize, table: V16, idx: @Vector(W, u8)) @Vector(W, u8) {
-    comptime std.debug.assert(W % 16 == 0);
+    comptime std.debug.assert(W > 0 and W % 16 == 0);
     if (W == 16) return lookup16(table, idx);
     if (W == 32 and has_avx2) {
         const wide: @Vector(32, u8) = std.simd.join(table, table);

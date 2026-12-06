@@ -55,8 +55,8 @@ pub inline fn requireLittleEndian() void {
 pub fn readHeader(comptime H: type, bytes: []const u8, magic: [4]u8, version: u16) LoadError!struct { *const H, []const u8 } {
     requireLittleEndian();
     comptime std.debug.assert(@alignOf(H) <= min_alignment);
-    if (@intFromPtr(bytes.ptr) % min_alignment != 0) return error.Misaligned;
     if (bytes.len < @sizeOf(H)) return error.Truncated;
+    if (@intFromPtr(bytes.ptr) % min_alignment != 0) return error.Misaligned;
     const h: *const H = @ptrCast(@alignCast(bytes.ptr));
     const p: *const Prefix = &h.prefix;
     if (!std.mem.eql(u8, &p.magic, &magic)) return error.BadMagic;
@@ -145,4 +145,12 @@ test "section rejects out of range and misaligned views" {
     try std.testing.expectError(error.Corrupt, section(u32, blob, 60, 2));
     try std.testing.expectError(error.Corrupt, section(u32, blob, 2, 1));
     try std.testing.expectError(error.Corrupt, section(u64, blob, 0, std.math.maxInt(u64)));
+}
+
+test "readHeader checks length before alignment on empty slice" {
+    const H = extern struct { prefix: Prefix };
+    try std.testing.expectError(error.Truncated, readHeader(H, &.{}, "TEST".*, 1));
+    var unaligned: [32]u8 align(8) = @splat(0);
+    try std.testing.expectError(error.Truncated, readHeader(H, unaligned[1..4], "TEST".*, 1));
+    try std.testing.expectError(error.Misaligned, readHeader(H, unaligned[1..], "TEST".*, 1));
 }

@@ -602,8 +602,11 @@ const Builder = struct {
         for (0..n) |u| old_of[new_id[u]] = @intCast(u);
 
         const stride_shift: u5 = @intCast(std.math.log2_int_ceil(u32, @max(num_classes, 1)));
-        const dense_bytes = (@as(u64, n) << stride_shift) * 4;
-        const dense_fits = (@as(u64, n) << stride_shift) <= @as(u64, std.math.maxInt(u32)) + 1;
+        const dense_entries = @as(u64, n) << stride_shift;
+        const dense_bytes = dense_entries * 4;
+        const dense_fits = dense_entries <= std.math.maxInt(usize) and
+            dense_entries <= @as(u64, std.math.maxInt(u32)) + 1 and
+            dense_bytes <= std.math.maxInt(usize);
         const dense = switch (options.layout) {
             .dense => if (dense_fits) true else return error.TooLarge,
             .sparse => false,

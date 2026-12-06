@@ -208,9 +208,17 @@ pub const Teddy = struct {
         }
         const recs = try blob.section(PatternRec, b, h.patterns_off, n);
         const lit = try blob.section(u8, b, h.bytes_off, h.bytes_len);
-        for (recs) |r| {
-            if (r.len < h.min_len or r.len > h.max_len) return error.Corrupt;
-            if (@as(u64, r.off) + r.len > lit.len) return error.Corrupt;
+        for (0..num_buckets) |k| {
+            var prev_index: ?u32 = null;
+            for (recs[h.bucket_start[k]..h.bucket_start[k + 1]]) |r| {
+                if (r.len < h.min_len or r.len > h.max_len) return error.Corrupt;
+                if (@as(u64, r.off) + r.len > lit.len) return error.Corrupt;
+                if (r.index >= n) return error.Corrupt;
+                if (prev_index) |pi| {
+                    if (r.index <= pi) return error.Corrupt;
+                }
+                prev_index = r.index;
+            }
         }
         var self: Teddy = .{
             .nocase = h.flags & flag_nocase != 0,
@@ -344,7 +352,7 @@ pub const Teddy = struct {
         ctx: anytype,
         comptime onCandidate: fn (@TypeOf(ctx), usize, u8) bool,
     ) bool {
-        if (!simd.has_shuffle or hay.len < p.* + W) return true;
+        if (!simd.has_shuffle or p.* > hay.len or hay.len - p.* < W) return true;
         const V = @Vector(W, u8);
         const low: V = @splat(0x0f);
         const four: V = @splat(4);
@@ -357,7 +365,7 @@ pub const Teddy = struct {
         const start_p = p.*;
         var prev0: V = @splat(0);
         var prev1: V = @splat(0);
-        while (p.* + W <= hay.len) : (p.* += W) {
+        while (hay.len - p.* >= W) : (p.* += W) {
             // Slim Teddy recurrence: load each chunk ONCE, compute nibbles ONCE,
             // and align fingerprint offsets across chunk boundaries via shiftRight.
             const c: V = hay[p.*..][0..W].*;
@@ -477,6 +485,47 @@ test "teddy blob round trips through a copy" {
     try testing.expectEqual(t.view.find("xxbetaalpha", 0), v.find("xxbetaalpha", 0));
     copy[0] = 'X';
     try testing.expectError(error.BadMagic, Teddy.load(copy));
+}
+
+test "teddy handles huge from without overflow and rejects corrupt bucket indices" {
+    const pats = [_]Pattern{
+        .{ .bytes = "alpha", .id = 1 },
+        .{ .bytes = "beta", .id = 2 },
+        .{ .bytes = "gamma", .id = 3 },
+        .{ .bytes = "delta", .id = 4 },
+        .{ .bytes = "epsilon", .id = 5 },
+        .{ .bytes = "zeta", .id = 6 },
+        .{ .bytes = "eta", .id = 7 },
+        .{ .bytes = "theta", .id = 8 },
+        .{ .bytes = "iota", .id = 9 },
+    };
+    var t = try Teddy.build(testing.allocator, &pats, .{});
+    defer t.deinit(testing.allocator);
+    try testing.expectEqual(@as(?Match, null), t.view.find("alpha beta", std.math.maxInt(usize)));
+    try testing.expectEqual(@as(?Match, null), t.view.find("alpha beta", std.math.maxInt(usize) - 8));
+
+    // Corrupt r.index out of range (>= n)
+    const copy = try blob.dupeAligned(testing.allocator, t.bytes);
+    defer testing.allocator.free(copy);
+    const hdr: *Header = @ptrCast(@alignCast(copy.ptr));
+    const recs = blob.sectionMut(PatternRec, copy, hdr.patterns_off, hdr.num_patterns);
+    recs[0].index = hdr.num_patterns;
+    try testing.expectError(error.Corrupt, Teddy.load(copy));
+
+    // Corrupt bucket ordering (non-ascending indices within a bucket)
+    const copy2 = try blob.dupeAligned(testing.allocator, t.bytes);
+    defer testing.allocator.free(copy2);
+    const hdr2: *Header = @ptrCast(@alignCast(copy2.ptr));
+    const recs2 = blob.sectionMut(PatternRec, copy2, hdr2.patterns_off, hdr2.num_patterns);
+    for (0..num_buckets) |k| {
+        const s = hdr2.bucket_start[k];
+        const e = hdr2.bucket_start[k + 1];
+        if (e - s >= 2) {
+            std.mem.swap(u32, &recs2[s].index, &recs2[s + 1].index);
+            break;
+        }
+    }
+    try testing.expectError(error.Corrupt, Teddy.load(copy2));
 }
 
 test "teddy differential against naive search" {
