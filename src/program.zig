@@ -666,6 +666,46 @@ fn scanAnchorPair(a: anytype, fb: *const ByteSet, input: []const u8, pos: usize)
     const bit20: V = @splat(0x20);
 
     var p = pos;
+    while (p + max_off + 64 <= input.len) : (p += 64) {
+        const h0 = blk: {
+            const c1: V = input[p + off1 ..][0..16].*;
+            const c2: V = input[p + off2 ..][0..16].*;
+            const m1 = if (a.len == 1) (c1 == b1_0) else if (b1_ci) ((c1 | bit20) == b1_lo) else ((c1 == b1_0) | (c1 == b1_1));
+            const m2 = if (a.len2 == 1) (c2 == b2_0) else if (b2_ci) ((c2 | bit20) == b2_lo) else ((c2 == b2_0) | (c2 == b2_1));
+            break :blk m1 & m2;
+        };
+        const h1 = blk: {
+            const c1: V = input[p + 16 + off1 ..][0..16].*;
+            const c2: V = input[p + 16 + off2 ..][0..16].*;
+            const m1 = if (a.len == 1) (c1 == b1_0) else if (b1_ci) ((c1 | bit20) == b1_lo) else ((c1 == b1_0) | (c1 == b1_1));
+            const m2 = if (a.len2 == 1) (c2 == b2_0) else if (b2_ci) ((c2 | bit20) == b2_lo) else ((c2 == b2_0) | (c2 == b2_1));
+            break :blk m1 & m2;
+        };
+        const h2 = blk: {
+            const c1: V = input[p + 32 + off1 ..][0..16].*;
+            const c2: V = input[p + 32 + off2 ..][0..16].*;
+            const m1 = if (a.len == 1) (c1 == b1_0) else if (b1_ci) ((c1 | bit20) == b1_lo) else ((c1 == b1_0) | (c1 == b1_1));
+            const m2 = if (a.len2 == 1) (c2 == b2_0) else if (b2_ci) ((c2 | bit20) == b2_lo) else ((c2 == b2_0) | (c2 == b2_1));
+            break :blk m1 & m2;
+        };
+        const h3 = blk: {
+            const c1: V = input[p + 48 + off1 ..][0..16].*;
+            const c2: V = input[p + 48 + off2 ..][0..16].*;
+            const m1 = if (a.len == 1) (c1 == b1_0) else if (b1_ci) ((c1 | bit20) == b1_lo) else ((c1 == b1_0) | (c1 == b1_1));
+            const m2 = if (a.len2 == 1) (c2 == b2_0) else if (b2_ci) ((c2 | bit20) == b2_lo) else ((c2 == b2_0) | (c2 == b2_1));
+            break :blk m1 & m2;
+        };
+        if (@reduce(.Or, h0 | h1 | h2 | h3)) {
+            const masks = [4]u16{ @bitCast(h0), @bitCast(h1), @bitCast(h2), @bitCast(h3) };
+            inline for (0..4) |g| {
+                var mask = masks[g];
+                while (mask != 0) : (mask &= mask - 1) {
+                    const cand = p + g * 16 + @ctz(mask);
+                    if (off1 == 0 or byteSetHas(fb, input[cand])) return cand;
+                }
+            }
+        }
+    }
     while (p + max_off + 16 <= input.len) : (p += 16) {
         const c1: V = input[p + off1 ..][0..16].*;
         const c2: V = input[p + off2 ..][0..16].*;
@@ -897,33 +937,53 @@ fn choosePrefilter(blob: []const u8, first_bytes: ?*const [32]u8) Prefilter {
         if (byteSetHas(fb, @intCast(i))) weight += byteWeight(@intCast(i));
     }
     if (weight * 5 > total) return .none;
+    if (!simd.has_shuffle) return .table;
     // Shufti: one bit per distinct row of low nibbles, at most 8 rows.
     var rows: [8]u16 = undefined;
     var row_count: usize = 0;
     var lo: [16]u8 = @splat(0);
     var hi: [16]u8 = @splat(0);
+    var exact_ok = true;
     for (0..16) |h| {
-        var row: u16 = 0;
-        for (0..16) |l| {
-            if (byteSetHas(fb, @intCast(h * 16 + l))) row |= @as(u16, 1) << @intCast(l);
-        }
+        const row: u16 = @as(u16, fb[2 * h]) | (@as(u16, fb[2 * h + 1]) << 8);
         if (row == 0) continue;
         const slot = for (rows[0..row_count], 0..) |r, k| {
             if (r == row) break k;
         } else blk: {
-            if (row_count == rows.len) return .table;
+            if (row_count == rows.len) {
+                exact_ok = false;
+                break :blk 0;
+            }
             rows[row_count] = row;
             row_count += 1;
             break :blk row_count - 1;
         };
+        if (!exact_ok) break;
         const bit = @as(u8, 1) << @intCast(slot);
         hi[h] |= bit;
-        for (0..16) |l| {
-            if (row & (@as(u16, 1) << @intCast(l)) != 0) lo[l] |= bit;
-        }
+        var m = row;
+        while (m != 0) : (m &= m - 1) lo[@ctz(m)] |= bit;
     }
-    if (!simd.has_shuffle) return .table;
-    return .{ .shufti = .{ .lo = lo, .hi = hi } };
+    if (exact_ok) return .{ .shufti = .{ .lo = lo, .hi = hi } };
+
+    // Approximate Shufti fallback (sound superset: zero false negatives, checked
+    // against the same 20% selectivity budget before accepting).
+    var approx_lo: [16]u8 = @splat(0);
+    var approx_hi: [16]u8 = @splat(0);
+    for (0..16) |h| {
+        const row: u16 = @as(u16, fb[2 * h]) | (@as(u16, fb[2 * h + 1]) << 8);
+        if (row == 0) continue;
+        const bit = @as(u8, 1) << @intCast(h & 7);
+        approx_hi[h] |= bit;
+        var m = row;
+        while (m != 0) : (m &= m - 1) approx_lo[@ctz(m)] |= bit;
+    }
+    var approx_weight: u32 = 0;
+    for (0..256) |i| {
+        if ((approx_lo[i & 15] & approx_hi[i >> 4]) != 0) approx_weight += byteWeight(@intCast(i));
+    }
+    if (approx_weight * 5 <= total) return .{ .shufti = .{ .lo = approx_lo, .hi = approx_hi } };
+    return .table;
 }
 
 /// Check a serialised program and return exactly its bytes. See `load`.
@@ -1087,25 +1147,44 @@ fn byteSetHas(set: *const ByteSet, b: u8) bool {
 /// The bytes a consuming NFA transition accepts, with the matching-time flags
 /// (case folding, `dot_all`) applied exactly as the NFA VM applies them.
 fn transitionBytes(t: compiler.Transition, flags: common.CompileFlags) ByteSet {
-    var set: ByteSet = @splat(0);
-    var b: usize = 0;
-    while (b < 256) : (b += 1) {
-        const c: u8 = @intCast(b);
-        const hit = switch (t.transition_type) {
-            .char => if (flags.case_insensitive)
-                std.ascii.toLower(t.data.char) == std.ascii.toLower(c)
-            else
-                t.data.char == c,
-            .char_class => if (flags.case_insensitive)
-                t.data.char_class.matchesCI(c)
-            else
-                t.data.char_class.matches(c),
-            .any => flags.dot_all or c != '\n',
-            .epsilon, .anchor, .literal_assertion => unreachable,
-        };
-        if (hit) byteSetAdd(&set, c);
+    switch (t.transition_type) {
+        .char => {
+            var set: ByteSet = @splat(0);
+            const c = t.data.char;
+            byteSetAdd(&set, c);
+            if (flags.case_insensitive and std.ascii.isAlphabetic(c)) {
+                byteSetAdd(&set, std.ascii.toLower(c));
+                byteSetAdd(&set, std.ascii.toUpper(c));
+            }
+            return set;
+        },
+        .any => {
+            var set: ByteSet = @splat(0xFF);
+            if (!flags.dot_all) set['\n' >> 3] &= ~(@as(u8, 1) << ('\n' & 7));
+            return set;
+        },
+        .char_class => {
+            var set: ByteSet = @splat(0);
+            const cc = t.data.char_class;
+            for (cc.ranges) |r| {
+                if (r.start > r.end) continue;
+                var b: usize = r.start;
+                while (b <= r.end) : (b += 1) {
+                    const c: u8 = @intCast(b);
+                    byteSetAdd(&set, c);
+                    if (flags.case_insensitive and std.ascii.isAlphabetic(c)) {
+                        byteSetAdd(&set, std.ascii.toLower(c));
+                        byteSetAdd(&set, std.ascii.toUpper(c));
+                    }
+                }
+            }
+            if (cc.negated) {
+                for (&set) |*byte| byte.* = ~byte.*;
+            }
+            return set;
+        },
+        .epsilon, .anchor, .literal_assertion => unreachable,
     }
-    return set;
 }
 
 fn build(allocator: std.mem.Allocator, re: *const Regex, options: BuildOptions) BuildError![]u8 {
@@ -1448,15 +1527,19 @@ fn chooseAnchors(allocator: std.mem.Allocator, start: u32, sets: []const ByteSet
         var members: [3]u8 = undefined;
         var size: usize = 0;
         var weight: u32 = 0;
-        for (0..256) |i| {
-            if (!byteSetHas(&here, @intCast(i))) continue;
-            if (size == members.len) {
+        for (here, 0..) |byte, k| {
+            var m = byte;
+            while (m != 0) : (m &= m - 1) {
+                if (size == members.len) {
+                    size += 1;
+                    break;
+                }
+                const b: u8 = @intCast(k * 8 + @ctz(m));
+                members[size] = b;
                 size += 1;
-                break;
+                weight += byteWeight(b);
             }
-            members[size] = @intCast(i);
-            size += 1;
-            weight += byteWeight(@intCast(i));
+            if (size > members.len) break;
         }
         if (size == 0) return best;
         if (size <= members.len and weight < second_weight) {
@@ -1536,7 +1619,7 @@ const tag_matched: u32 = 1 << 4;
 const group_bit: u32 = 1 << 31;
 
 /// Key arena words per cached DFA state on top of a bitset key's.
-const arena_slack_per_state: usize = 8;
+const arena_slack_per_state: usize = 7;
 
 const ThreadList = struct {
     ids: []u32,
@@ -1592,6 +1675,9 @@ pub const Scratch = struct {
     /// Where each DFA state's key starts in `arena`: tag, payload length,
     /// payload (a bitset, or an ordered list of NFA states).
     key_off: []u32,
+    /// Packed mid-match self-loop accelerator per DFA state (0=unknown, 1=none,
+    /// 2/3/4=1..3 exit bytes, 5=contiguous range lo/span).
+    accel: []u32,
     arena: []u32,
     hash: []u32,
     set_a: []u32,
@@ -1673,6 +1759,7 @@ pub const Scratch = struct {
         list_starts: usize,
         trans: usize,
         key_off: usize,
+        accel: usize,
         arena: usize,
         arena_words: usize,
         hash: usize,
@@ -1709,6 +1796,8 @@ pub const Scratch = struct {
         l.trans = off;
         off += dfa_cap * stride * 4;
         l.key_off = off;
+        off += dfa_cap * 4;
+        l.accel = off;
         off += dfa_cap * 4;
         l.arena = off;
         off += l.arena_words * 4;
@@ -1752,6 +1841,7 @@ pub const Scratch = struct {
             .hash_mask = l.hash_len - 1,
             .trans = u32s.at(memory, l.trans, @as(usize, dfa_cap) * l.stride),
             .key_off = u32s.at(memory, l.key_off, dfa_cap),
+            .accel = u32s.at(memory, l.accel, dfa_cap),
             .arena = u32s.at(memory, l.arena, l.arena_words),
             .hash = u32s.at(memory, l.hash, l.hash_len),
             .set_a = sets[0..l.words],
@@ -1905,6 +1995,7 @@ pub const Scratch = struct {
         self.arena[off + 1] = @intCast(payload.len);
         @memcpy(self.arena[off + 2 ..][0..payload.len], payload);
         self.key_off[index] = off;
+        self.accel[index] = 0;
         @memset(self.trans[@as(usize, index) * self.stride ..][0..self.stride], trans_uncomputed);
         self.hash[slot] = index + 1;
         return index;
@@ -2183,6 +2274,78 @@ pub const Scratch = struct {
         return candidate;
     }
 
+    /// Inspect a self-looping DFA state's class transitions to build a compact
+    /// 4-byte SIMD accelerator (1..3 exit bytes or contiguous byte range).
+    fn prepAccel(self: *Scratch, program: *const Program, row: u32, s_idx: u32) error{BudgetExceeded}!void {
+        var cls_self: [256]bool = @splat(false);
+        var sym: u32 = 0;
+        while (sym < program.class_count) : (sym += 1) {
+            const slot = @as(usize, row) + sym;
+            var tr = self.trans[slot];
+            if (tr == trans_uncomputed) {
+                tr = self.computeTransition(program, row, sym) catch |err| switch (err) {
+                    error.DfaFull => {
+                        self.accel[s_idx] = 1;
+                        return;
+                    },
+                    error.BudgetExceeded => return error.BudgetExceeded,
+                };
+                self.trans[slot] = tr;
+            }
+            cls_self[sym] = (tr == row);
+        }
+        var exit_bytes: [3]u8 = .{ 0, 0, 0 };
+        var exit_count: usize = 0;
+        var self_count: usize = 0;
+        var first_self: u8 = 0;
+        var last_self: u8 = 0;
+        for (0..256) |b| {
+            if (cls_self[program.classes[b]]) {
+                if (self_count == 0) first_self = @intCast(b);
+                last_self = @intCast(b);
+                self_count += 1;
+            } else {
+                if (exit_count < 3) exit_bytes[exit_count] = @intCast(b);
+                exit_count += 1;
+            }
+        }
+        if (exit_count >= 1 and exit_count <= 3) {
+            const kind: u32 = @intCast(1 + exit_count); // 2, 3, or 4
+            self.accel[s_idx] = kind |
+                (@as(u32, exit_bytes[0]) << 8) |
+                (@as(u32, exit_bytes[1]) << 16) |
+                (@as(u32, exit_bytes[2]) << 24);
+        } else if (self_count >= 2 and @as(usize, last_self) - @as(usize, first_self) + 1 == self_count) {
+            self.accel[s_idx] = 5 | (@as(u32, first_self) << 8) | (@as(u32, last_self - first_self) << 16);
+        } else {
+            self.accel[s_idx] = 1;
+        }
+    }
+
+    inline fn skipSelfLoop(accel_val: u32, slice: []const u8, from: usize) usize {
+        const kind: u8 = @truncate(accel_val);
+        return switch (kind) {
+            2 => std.mem.indexOfScalarPos(u8, slice, from, @truncate(accel_val >> 8)) orelse slice.len,
+            3 => indexOfAny(2, slice, from, .{ @truncate(accel_val >> 8), @truncate(accel_val >> 16) }) orelse slice.len,
+            4 => indexOfAny(3, slice, from, .{ @truncate(accel_val >> 8), @truncate(accel_val >> 16), @truncate(accel_val >> 24) }) orelse slice.len,
+            5 => blk: {
+                const V = @Vector(16, u8);
+                const lo: u8 = @truncate(accel_val >> 8);
+                const span: u8 = @truncate(accel_val >> 16);
+                const vlo: V = @splat(lo);
+                const vspan: V = @splat(span);
+                var q = from;
+                while (q + 16 <= slice.len) : (q += 16) {
+                    const miss = (@as(V, slice[q..][0..16].*) -% vlo) > vspan;
+                    if (@reduce(.Or, miss)) break :blk q + @ctz(@as(u16, @bitCast(miss)));
+                }
+                while (q < slice.len and (slice[q] -% lo) <= span) : (q += 1) {}
+                break :blk q;
+            },
+            else => from,
+        };
+    }
+
     /// A forward scan from `from` in `mode` (search or forward): the end of
     /// the leftmost match for the forward DFA, or the first match end seen
     /// for the search DFA (`stop_at_accept`). While no thread is alive the
@@ -2239,6 +2402,21 @@ pub const Scratch = struct {
                     continue;
                 }
                 t &= trans_row;
+            } else if (t == state and i + 1 < limit) {
+                // Mid-match plain self-loop (non-accepting, non-dead, non-start).
+                const s_idx = state / self.stride;
+                var a = self.accel[s_idx];
+                if (a == 0) {
+                    self.steps += i + 1 - counted;
+                    counted = i + 1;
+                    try self.prepAccel(program, state, s_idx);
+                    limit = self.scanLimit(input.len, i + 1);
+                    a = self.accel[s_idx];
+                }
+                if (a >= 2 and i + 1 < limit) {
+                    i = skipSelfLoop(a, input[0..limit], i + 1);
+                    continue;
+                }
             }
             state = t;
             i += 1;
@@ -2320,7 +2498,8 @@ pub const Scratch = struct {
     fn dfaFind(self: *Scratch, program: *const Program, input: []const u8, from: usize) DfaError!?Span {
         var live_from: usize = from;
         const end = (try self.forwardScan(program, input, from, mode_forward, false, &live_from)) orelse return null;
-        return .{ .start = try self.dfaReverseStart(program, input, end, live_from), .end = end };
+        const rev_from = if (program.max_len) |ml| @max(live_from, end -| ml) else live_from;
+        return .{ .start = try self.dfaReverseStart(program, input, end, rev_from), .end = end };
     }
 
     // -- NFA simulation -------------------------------------------------------
