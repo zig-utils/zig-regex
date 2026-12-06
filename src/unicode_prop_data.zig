@@ -994,7 +994,7 @@ pub const sc_ranges = [_]ScRange{
 pub fn scriptId(name: []const u8) ?u16 {
     return sc_name_map.get(name);
 }
-const sc_name_map = std.StaticStringMap(u16).initComptime(.{
+pub const sc_name_map = std.StaticStringMap(u16).initComptime(.{
     .{ "Adlam", 0 },
     .{ "Adlm", 0 },
     .{ "Aghb", 20 },
@@ -1615,7 +1615,7 @@ pub const BinaryProp = enum(u8) {
 pub fn binaryFromName(name: []const u8) ?BinaryProp {
     return bp_name_map.get(name);
 }
-const bp_name_map = std.StaticStringMap(BinaryProp).initComptime(.{
+pub const bp_name_map = std.StaticStringMap(BinaryProp).initComptime(.{
     .{ "AHex", .ASCII_Hex_Digit },
     .{ "Alpha", .Alphabetic },
     .{ "Alphabetic", .Alphabetic },

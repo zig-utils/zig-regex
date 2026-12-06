@@ -338,50 +338,51 @@ pub const UnicodeProperty = enum {
     Not_Assigned,
     Cn,
 
+    const exact_map = std.StaticStringMap(UnicodeProperty).initComptime(.{
+        .{ "Letter", .Letter },                     .{ "L", .L },
+        .{ "Cased_Letter", .Cased_Letter },         .{ "LC", .LC },
+        .{ "Lowercase_Letter", .Lowercase_Letter }, .{ "Ll", .Ll },
+        .{ "Uppercase_Letter", .Uppercase_Letter }, .{ "Lu", .Lu },
+        .{ "Titlecase_Letter", .Titlecase_Letter }, .{ "Lt", .Lt },
+        .{ "Modifier_Letter", .Modifier_Letter },   .{ "Lm", .Lm },
+        .{ "Other_Letter", .Other_Letter },         .{ "Lo", .Lo },
+        .{ "Mark", .Mark },                         .{ "M", .M },
+        .{ "Combining_Mark", .Mark },               .{ "Nonspacing_Mark", .Nonspacing_Mark },
+        .{ "Mn", .Mn },                             .{ "Spacing_Mark", .Spacing_Mark },
+        .{ "Mc", .Mc },                             .{ "Enclosing_Mark", .Enclosing_Mark },
+        .{ "Me", .Me },                             .{ "Number", .Number },
+        .{ "N", .N },                               .{ "Decimal_Number", .Decimal_Number },
+        .{ "Nd", .Nd },                             .{ "digit", .Decimal_Number },
+        .{ "Letter_Number", .Letter_Number },       .{ "Nl", .Nl },
+        .{ "Other_Number", .Other_Number },         .{ "No", .No },
+        .{ "Punctuation", .Punctuation },           .{ "P", .P },
+        .{ "punct", .Punctuation },                 .{ "Connector_Punctuation", .Connector_Punctuation },
+        .{ "Pc", .Pc },                             .{ "Dash_Punctuation", .Dash_Punctuation },
+        .{ "Pd", .Pd },                             .{ "Open_Punctuation", .Open_Punctuation },
+        .{ "Ps", .Ps },                             .{ "Close_Punctuation", .Close_Punctuation },
+        .{ "Pe", .Pe },                             .{ "Initial_Punctuation", .Initial_Punctuation },
+        .{ "Pi", .Pi },                             .{ "Final_Punctuation", .Final_Punctuation },
+        .{ "Pf", .Pf },                             .{ "Other_Punctuation", .Other_Punctuation },
+        .{ "Po", .Po },                             .{ "Symbol", .Symbol },
+        .{ "S", .S },                               .{ "Math_Symbol", .Math_Symbol },
+        .{ "Sm", .Sm },                             .{ "Currency_Symbol", .Currency_Symbol },
+        .{ "Sc", .Sc },                             .{ "Modifier_Symbol", .Modifier_Symbol },
+        .{ "Sk", .Sk },                             .{ "Other_Symbol", .Other_Symbol },
+        .{ "So", .So },                             .{ "Separator", .Separator },
+        .{ "Z", .Z },                               .{ "Space_Separator", .Space_Separator },
+        .{ "Zs", .Zs },                             .{ "Line_Separator", .Line_Separator },
+        .{ "Zl", .Zl },                             .{ "Paragraph_Separator", .Paragraph_Separator },
+        .{ "Zp", .Zp },                             .{ "Other", .Other },
+        .{ "C", .C },                               .{ "Control", .Control },
+        .{ "Cc", .Cc },                             .{ "cntrl", .Cc },
+        .{ "Format", .Format },                     .{ "Cf", .Cf },
+        .{ "Surrogate", .Surrogate },               .{ "Cs", .Cs },
+        .{ "Private_Use", .Private_Use },           .{ "Co", .Co },
+        .{ "Unassigned", .Not_Assigned },           .{ "Cn", .Cn },
+    });
+
     pub fn fromString(s: []const u8) ?UnicodeProperty {
-        const map = std.StaticStringMap(UnicodeProperty).initComptime(.{
-            .{ "Letter", .Letter },                     .{ "L", .L },
-            .{ "Cased_Letter", .Cased_Letter },         .{ "LC", .LC },
-            .{ "Lowercase_Letter", .Lowercase_Letter }, .{ "Ll", .Ll },
-            .{ "Uppercase_Letter", .Uppercase_Letter }, .{ "Lu", .Lu },
-            .{ "Titlecase_Letter", .Titlecase_Letter }, .{ "Lt", .Lt },
-            .{ "Modifier_Letter", .Modifier_Letter },   .{ "Lm", .Lm },
-            .{ "Other_Letter", .Other_Letter },         .{ "Lo", .Lo },
-            .{ "Mark", .Mark },                         .{ "M", .M },
-            .{ "Combining_Mark", .Mark },               .{ "Nonspacing_Mark", .Nonspacing_Mark },
-            .{ "Mn", .Mn },                             .{ "Spacing_Mark", .Spacing_Mark },
-            .{ "Mc", .Mc },                             .{ "Enclosing_Mark", .Enclosing_Mark },
-            .{ "Me", .Me },                             .{ "Number", .Number },
-            .{ "N", .N },                               .{ "Decimal_Number", .Decimal_Number },
-            .{ "Nd", .Nd },                             .{ "digit", .Decimal_Number },
-            .{ "Letter_Number", .Letter_Number },       .{ "Nl", .Nl },
-            .{ "Other_Number", .Other_Number },         .{ "No", .No },
-            .{ "Punctuation", .Punctuation },           .{ "P", .P },
-            .{ "punct", .Punctuation },                 .{ "Connector_Punctuation", .Connector_Punctuation },
-            .{ "Pc", .Pc },                             .{ "Dash_Punctuation", .Dash_Punctuation },
-            .{ "Pd", .Pd },                             .{ "Open_Punctuation", .Open_Punctuation },
-            .{ "Ps", .Ps },                             .{ "Close_Punctuation", .Close_Punctuation },
-            .{ "Pe", .Pe },                             .{ "Initial_Punctuation", .Initial_Punctuation },
-            .{ "Pi", .Pi },                             .{ "Final_Punctuation", .Final_Punctuation },
-            .{ "Pf", .Pf },                             .{ "Other_Punctuation", .Other_Punctuation },
-            .{ "Po", .Po },                             .{ "Symbol", .Symbol },
-            .{ "S", .S },                               .{ "Math_Symbol", .Math_Symbol },
-            .{ "Sm", .Sm },                             .{ "Currency_Symbol", .Currency_Symbol },
-            .{ "Sc", .Sc },                             .{ "Modifier_Symbol", .Modifier_Symbol },
-            .{ "Sk", .Sk },                             .{ "Other_Symbol", .Other_Symbol },
-            .{ "So", .So },                             .{ "Separator", .Separator },
-            .{ "Z", .Z },                               .{ "Space_Separator", .Space_Separator },
-            .{ "Zs", .Zs },                             .{ "Line_Separator", .Line_Separator },
-            .{ "Zl", .Zl },                             .{ "Paragraph_Separator", .Paragraph_Separator },
-            .{ "Zp", .Zp },                             .{ "Other", .Other },
-            .{ "C", .C },                               .{ "Control", .Control },
-            .{ "Cc", .Cc },                             .{ "cntrl", .Cc },
-            .{ "Format", .Format },                     .{ "Cf", .Cf },
-            .{ "Surrogate", .Surrogate },               .{ "Cs", .Cs },
-            .{ "Private_Use", .Private_Use },           .{ "Co", .Co },
-            .{ "Unassigned", .Not_Assigned },           .{ "Cn", .Cn },
-        });
-        return map.get(s);
+        return exact_map.get(s);
     }
 };
 
@@ -443,6 +444,8 @@ const prop_data = @import("unicode_prop_data.zig");
 /// own code point (e.g. `\P{L}` matches one), and `String.fromCodePoint(0xD800)`
 /// produces exactly that encoding, so property matching must decode it.
 pub fn decodeUtf8Lenient(bytes: []const u8) ?struct { codepoint: Codepoint, len: u3 } {
+    if (bytes.len == 0) return null;
+    if (bytes[0] < 0x80) return .{ .codepoint = bytes[0], .len = 1 };
     if (decodeUtf8(bytes)) |d| {
         return .{ .codepoint = d.codepoint, .len = d.len };
     } else |_| {}
@@ -541,23 +544,92 @@ fn looseEquals(a: []const u8, b: []const u8) bool {
     }
 }
 
+fn normalizeLoose(name: []const u8, buf: *[128]u8) ?[]const u8 {
+    var out: usize = 0;
+    for (name) |c| {
+        if (c == '_' or c == '-' or c == ' ') continue;
+        if (!std.ascii.isAlphanumeric(c)) return null;
+        if (out >= buf.len) return null;
+        buf[out] = std.ascii.toLower(c);
+        out += 1;
+    }
+    return buf[0..out];
+}
+
+fn comptimeLooseKey(comptime s: []const u8) []const u8 {
+    comptime {
+        var len: usize = 0;
+        for (s) |c| {
+            if (c != '_' and c != '-' and c != ' ') len += 1;
+        }
+        var out: [len]u8 = undefined;
+        var idx: usize = 0;
+        for (s) |c| {
+            if (c != '_' and c != '-' and c != ' ') {
+                out[idx] = std.ascii.toLower(c);
+                idx += 1;
+            }
+        }
+        const final = out;
+        return &final;
+    }
+}
+
+fn buildLooseMap(comptime V: type, comptime src: anytype, comptime extra: anytype) std.StaticStringMap(V) {
+    comptime {
+        @setEvalBranchQuota(200_000);
+        const src_keys = src.keys();
+        const src_vals = src.values();
+        const max_entries = src_keys.len + extra.len;
+        var entries: [max_entries]struct { []const u8, V } = undefined;
+        var count: usize = 0;
+        for (src_keys, src_vals) |k, v| {
+            const lk = comptimeLooseKey(k);
+            var dup = false;
+            for (entries[0..count]) |e| {
+                if (std.mem.eql(u8, e[0], lk)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                entries[count] = .{ lk, v };
+                count += 1;
+            }
+        }
+        for (extra) |ex| {
+            const lk = comptimeLooseKey(ex[0]);
+            var dup = false;
+            for (entries[0..count]) |e| {
+                if (std.mem.eql(u8, e[0], lk)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                entries[count] = .{ lk, ex[1] };
+                count += 1;
+            }
+        }
+        return std.StaticStringMap(V).initComptime(entries[0..count]);
+    }
+}
+
+const gc_loose_map = buildLooseMap(UnicodeProperty, UnicodeProperty.exact_map, .{
+    .{ "Not_Assigned", UnicodeProperty.Not_Assigned },
+});
+const bp_loose_map = buildLooseMap(prop_data.BinaryProp, prop_data.bp_name_map, .{});
+const sc_loose_map = buildLooseMap(u16, prop_data.sc_name_map, .{});
+
 fn unicodePropertyFromString(name: []const u8) ?UnicodeProperty {
     return UnicodeProperty.fromString(name);
 }
 
 fn unicodePropertyFromStringLoose(name: []const u8) ?UnicodeProperty {
     if (unicodePropertyFromString(name)) |p| return p;
-    const info = @typeInfo(UnicodeProperty).@"enum";
-    if (@hasField(@TypeOf(info), "field_names")) {
-        inline for (info.field_names) |field_name| {
-            if (looseEquals(name, field_name)) return @field(UnicodeProperty, field_name);
-        }
-    } else {
-        inline for (info.fields) |field| {
-            if (looseEquals(name, field.name)) return @field(UnicodeProperty, field.name);
-        }
-    }
-    return null;
+    var buf: [128]u8 = undefined;
+    const norm = normalizeLoose(name, &buf) orelse return null;
+    return gc_loose_map.get(norm);
 }
 
 fn binaryPropertyFromString(name: []const u8) ?prop_data.BinaryProp {
@@ -566,42 +638,9 @@ fn binaryPropertyFromString(name: []const u8) ?prop_data.BinaryProp {
 
 fn binaryPropertyFromStringLoose(name: []const u8) ?prop_data.BinaryProp {
     if (binaryPropertyFromString(name)) |bp| return bp;
-    const info = @typeInfo(prop_data.BinaryProp).@"enum";
-    if (@hasField(@TypeOf(info), "field_names")) {
-        inline for (info.field_names) |field_name| {
-            if (looseEquals(name, field_name)) return @field(prop_data.BinaryProp, field_name);
-        }
-    } else {
-        inline for (info.fields) |field| {
-            if (looseEquals(name, field.name)) return @field(prop_data.BinaryProp, field.name);
-        }
-    }
-    return null;
-}
-
-fn canonicalAliasFromLoose(name: []const u8, buf: *[128]u8) ?[]const u8 {
-    var out: usize = 0;
-    var word_start = true;
-    var saw_sep = false;
-    for (name) |c| {
-        if (c == '_' or c == '-' or c == ' ') {
-            saw_sep = out > 0;
-            word_start = true;
-            continue;
-        }
-        if (!std.ascii.isAlphanumeric(c)) return null;
-        if (saw_sep) {
-            if (out >= buf.len) return null;
-            buf[out] = '_';
-            out += 1;
-            saw_sep = false;
-        }
-        if (out >= buf.len) return null;
-        buf[out] = if (word_start) std.ascii.toUpper(c) else std.ascii.toLower(c);
-        out += 1;
-        word_start = false;
-    }
-    return buf[0..out];
+    var buf: [128]u8 = undefined;
+    const norm = normalizeLoose(name, &buf) orelse return null;
+    return bp_loose_map.get(norm);
 }
 
 fn scriptIdFromString(name: []const u8) ?u16 {
@@ -610,15 +649,25 @@ fn scriptIdFromString(name: []const u8) ?u16 {
 
 fn scriptIdFromStringLoose(name: []const u8) ?u16 {
     if (prop_data.scriptId(name)) |id| return id;
-    var canonical_buf: [128]u8 = undefined;
-    if (canonicalAliasFromLoose(name, &canonical_buf)) |canonical| {
-        if (prop_data.scriptId(canonical)) |id| return id;
-    }
-    return null;
+    var buf: [128]u8 = undefined;
+    const norm = normalizeLoose(name, &buf) orelse return null;
+    return sc_loose_map.get(norm);
 }
+
+const ascii_sc_table: [128]u16 = blk: {
+    var t: [128]u16 = @splat(prop_data.unknown_script);
+    for (prop_data.sc_ranges) |r| {
+        if (r.lo >= 128) break;
+        const hi = @min(r.hi, 127);
+        var cp: usize = r.lo;
+        while (cp <= hi) : (cp += 1) t[cp] = r.sc;
+    }
+    break :blk t;
+};
 
 /// The Script value of a codepoint (Unknown when not in any explicit range).
 pub fn scriptOf(cp: Codepoint) u16 {
+    if (cp < 128) return ascii_sc_table[cp];
     const ranges = prop_data.sc_ranges;
     var lo: usize = 0;
     var hi: usize = ranges.len;
@@ -632,6 +681,7 @@ pub fn scriptOf(cp: Codepoint) u16 {
 
 fn matchScriptExtensions(cp: Codepoint, sc: u16) bool {
     const ranges = prop_data.scx_ranges;
+    if (ranges.len > 0 and cp < ranges[0].lo) return scriptOf(cp) == sc;
     var lo: usize = 0;
     var hi: usize = ranges.len;
     while (lo < hi) {
@@ -716,12 +766,14 @@ pub const SpecMatcher = struct {
     }
 
     fn generalCategoryOf(self: *SpecMatcher, cp: Codepoint) GeneralCategory {
+        if (cp < 128) return ascii_gc_table[cp];
         const ranges = &gc_data.gc_ranges;
         if (cachedGcRangeIndex(ranges, &self.gc_idx, cp)) |idx| return ranges[idx].cat;
         return .Cn;
     }
 
     fn scriptOf(self: *SpecMatcher, cp: Codepoint) u16 {
+        if (cp < 128) return ascii_sc_table[cp];
         const ranges = &prop_data.sc_ranges;
         if (cachedScRangeIndex(ranges, &self.sc_idx, cp)) |idx| return ranges[idx].sc;
         return prop_data.unknown_script;
@@ -729,6 +781,7 @@ pub const SpecMatcher = struct {
 
     fn matchScriptExtensions(self: *SpecMatcher, cp: Codepoint, sc: u16) bool {
         const ranges = &prop_data.scx_ranges;
+        if (ranges.len > 0 and cp < ranges[0].lo) return self.scriptOf(cp) == sc;
         if (cachedScxRangeIndex(ranges, &self.scx_idx, cp)) |idx| {
             const r = ranges[idx];
             for (prop_data.scx_pool[r.start .. r.start + r.len]) |id| if (id == sc) return true;
@@ -1223,6 +1276,27 @@ test "unicode: property matching consistency" {
     var i: Codepoint = '0';
     while (i <= '9') : (i += 1) {
         try std.testing.expect(matchesProperty(i, .Number));
+    }
+}
+
+test "unicode: loose property aliases and ASCII script fast path" {
+    try std.testing.expectEqual(@as(?PropSpec, .{ .gc = .Mark }), resolveProperty(null, "combining-mark", false));
+    try std.testing.expectEqual(@as(?PropSpec, .{ .gc = .Not_Assigned }), resolveProperty(null, "unassigned", false));
+    try std.testing.expectEqual(@as(?PropSpec, .{ .gc = .Decimal_Number }), resolveProperty("gc", "DIGIT", false));
+    try std.testing.expectEqual(@as(?PropSpec, .{ .binary = .Alphabetic }), resolveProperty(null, "alpha", false));
+    try std.testing.expectEqual(@as(?PropSpec, .{ .binary = .White_Space }), resolveProperty(null, "w-space", false));
+    try std.testing.expectEqual(@as(?PropSpec, .{ .binary = .ASCII_Hex_Digit }), resolveProperty(null, "a_hex", false));
+    try std.testing.expect(resolveProperty("sc", "sign_writing", false) != null);
+    try std.testing.expect(resolveProperty("sc", "oldpersian", false) != null);
+    // Strict mode still rejects loose-only spellings.
+    try std.testing.expectEqual(@as(?PropSpec, null), resolveProperty(null, "combining-mark", true));
+    try std.testing.expectEqual(@as(?PropSpec, null), resolveProperty(null, "w-space", true));
+    // ASCII fast path agrees with SpecMatcher across all 128 ASCII code points.
+    const latin = scriptIdFromString("Latin").?;
+    var sm = SpecMatcher.init(.{ .script_extensions = latin });
+    for (0..128) |c| {
+        const cp: Codepoint = @intCast(c);
+        try std.testing.expectEqual(scriptOf(cp) == latin, sm.matches(cp));
     }
 }
 

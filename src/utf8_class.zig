@@ -57,6 +57,61 @@ pub fn compilable(set: *const ClassSet) bool {
     return true;
 }
 
+fn countSmallPositiveCps(set: *const ClassSet, cap: usize) ?usize {
+    if (set.op != .union_ or set.negated) return null;
+    var total: usize = 0;
+    for (set.items) |it| {
+        switch (it) {
+            .range => |r| {
+                if (r.lo > r.hi) continue;
+                const span: usize = @as(usize, r.hi - r.lo) + 1;
+                if (span > cap - total) return null;
+                total += span;
+            },
+            .string => |s| {
+                if (s.len != 1) return null;
+                if (total + 1 > cap) return null;
+                total += 1;
+            },
+            .nested => |n| {
+                const sub = countSmallPositiveCps(n, cap - total) orelse return null;
+                total += sub;
+            },
+            .property => return null,
+        }
+    }
+    return total;
+}
+
+fn smallPositiveCaseInvariant(set: *const ClassSet, root: *const ClassSet) bool {
+    const folds = @import("unicode_casefold_data.zig");
+    var buf: [4]u21 = undefined;
+    for (set.items) |it| {
+        switch (it) {
+            .range => |r| {
+                if (r.lo > r.hi) continue;
+                var cp = r.lo;
+                while (cp <= r.hi) : (cp += 1) {
+                    for (folds.simpleFoldClass(cp, &buf)) |partner| {
+                        if (!root.matchesMode(partner, .none)) return false;
+                    }
+                    if (cp == MAX_CP) break;
+                }
+            },
+            .string => |s| {
+                for (folds.simpleFoldClass(s[0], &buf)) |partner| {
+                    if (!root.matchesMode(partner, .none)) return false;
+                }
+            },
+            .nested => |n| {
+                if (!smallPositiveCaseInvariant(n, root)) return false;
+            },
+            .property => return false,
+        }
+    }
+    return true;
+}
+
 /// ECMA-262 Canonicalize (22.2.2.7.3) leaves a class unchanged exactly when
 /// membership agrees across every simple-fold edge. The generated table also
 /// covers incoming edges (Kelvin sign -> k), which checking only members misses.
@@ -68,6 +123,12 @@ pub fn caseInvariant(set: *const ClassSet) bool {
         .nested => |nested| if (!caseInvariant(nested)) return false,
         else => {},
     };
+    // Fast path for small positive sets (e.g. `\s`, `[0-9]`, `[a-z]`): check
+    // each member's equivalence class directly instead of scanning all ~1,400
+    // Unicode fold ranges.
+    if (countSmallPositiveCps(set, 64) != null) {
+        return smallPositiveCaseInvariant(set, set);
+    }
     const folds = @import("unicode_casefold_data.zig");
     for (folds.fold_ranges) |range| {
         var cp = range.start;
@@ -120,20 +181,32 @@ fn lessThanRange(_: void, a: CpRange, b: CpRange) bool {
 fn normalize(allocator: std.mem.Allocator, ranges: []CpRange) ![]CpRange {
     var out: std.ArrayList(CpRange) = .empty;
     errdefer out.deinit(allocator);
-    if (ranges.len == 0) return out.toOwnedSlice(allocator);
+    // Clamp to [0, MAX_CP] and filter empty ranges BEFORE sorting/merging so
+    // an invalid or out-of-range interval cannot swallow valid neighbors or
+    // overflow `cur.hi + 1`.
+    var valid_len: usize = 0;
+    for (ranges) |r| {
+        const hi = @min(r.hi, MAX_CP);
+        if (r.lo <= hi) {
+            ranges[valid_len] = .{ .lo = r.lo, .hi = hi };
+            valid_len += 1;
+        }
+    }
+    if (valid_len == 0) return out.toOwnedSlice(allocator);
+    const valid = ranges[0..valid_len];
 
-    std.mem.sort(CpRange, ranges, {}, lessThanRange);
-    var cur = ranges[0];
-    for (ranges[1..]) |r| {
+    std.mem.sort(CpRange, valid, {}, lessThanRange);
+    var cur = valid[0];
+    for (valid[1..]) |r| {
         // Merge when overlapping or touching (r.lo <= cur.hi + 1).
-        if (r.lo <= cur.hi + 1) {
+        if (r.lo <= cur.hi +| 1) {
             if (r.hi > cur.hi) cur.hi = r.hi;
         } else {
-            try appendClamped(allocator, &out, cur);
+            try out.append(allocator, cur);
             cur = r;
         }
     }
-    try appendClamped(allocator, &out, cur);
+    try out.append(allocator, cur);
     return out.toOwnedSlice(allocator);
 }
 
@@ -196,10 +269,6 @@ pub fn toCodepointRanges(allocator: std.mem.Allocator, set: *const ClassSet, fol
     if (!set.negated) return positive;
     defer allocator.free(positive);
     return try complement(allocator, positive);
-}
-
-inline fn utf8Len(cp: u21) u3 {
-    return if (cp <= 0x7F) 1 else if (cp <= 0x7FF) 2 else if (cp <= 0xFFFF) 3 else 4;
 }
 
 /// Encode the same-length range [lo, hi] into byte-range sequences, recursing
