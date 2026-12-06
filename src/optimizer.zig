@@ -123,6 +123,12 @@ pub const Optimizer = struct {
 
     /// Analyze AST and extract optimization information
     pub fn analyze(self: *Optimizer, root: *ast.Node) !OptimizationInfo {
+        return self.analyzeWithFlags(root, .{});
+    }
+
+    /// Analyze AST with compile flags so flag-dependent tables (case-folding,
+    /// dot-all, bytes mode) stay sound.
+    pub fn analyzeWithFlags(self: *Optimizer, root: *ast.Node, flags: common.CompileFlags) !OptimizationInfo {
         var info = OptimizationInfo{};
         errdefer info.deinit(self.allocator);
 
@@ -179,7 +185,7 @@ pub const Optimizer = struct {
         info.unicode_repeat_atom = detectUnicodeRepeatAtom(anchoredCore(root) orelse root);
 
         // Leading unbounded greedy class (for the DFA-search run-skip).
-        info.first_unbounded_class = detectFirstUnboundedClass(root);
+        info.first_unbounded_class = detectFirstUnboundedClass(root, flags);
 
         // Alternation-of-literals fast path (>= 2 literals).
         if (info.exact_literal == null) {
@@ -422,23 +428,37 @@ pub const Optimizer = struct {
     }
 
     /// Byte-membership table for a literal or char-class node, or null.
-    fn classTableOf(node: *ast.Node) ?[256]bool {
+    fn classTableOf(node: *ast.Node, flags: common.CompileFlags) ?[256]bool {
         var t = std.mem.zeroes([256]bool);
         switch (node.node_type) {
-            .literal => t[node.data.literal] = true,
+            .literal => {
+                const c = node.data.literal;
+                t[c] = true;
+                if (flags.case_insensitive) {
+                    if (c >= 'a' and c <= 'z') t[c - 32] = true;
+                    if (c >= 'A' and c <= 'Z') t[c + 32] = true;
+                }
+            },
             .char_class => {
                 const cc = node.data.char_class;
                 var b: usize = 0;
                 while (b < 256) : (b += 1) {
-                    if (cc.matches(@intCast(b))) t[b] = true;
+                    const matched = if (flags.case_insensitive) cc.matchesCI(@intCast(b)) else cc.matches(@intCast(b));
+                    if (matched) t[b] = true;
                 }
             },
-            // `.` — every byte but the line terminator (the death-skip only needs
-            // a non-null table; the bytes matter solely as documentation here).
             .any => {
-                var b: usize = 0;
-                while (b < 256) : (b += 1) t[b] = true;
-                t['\n'] = false;
+                if (flags.bytes) {
+                    var b: usize = 0;
+                    while (b < 256) : (b += 1) t[b] = if (flags.dot_all) true else b != '\n';
+                } else {
+                    // In UTF-8 mode, bytes >= 0x80 may be invalid UTF-8 or multi-byte
+                    // line terminators (U+2028/U+2029), so only mark ASCII bytes safe.
+                    var b: usize = 0;
+                    while (b < 128) : (b += 1) {
+                        t[b] = if (flags.dot_all) true else (b != '\n' and b != '\r');
+                    }
+                }
             },
             else => return null,
         }
@@ -450,7 +470,7 @@ pub const Optimizer = struct {
     /// plain groups.
     /// Walks only leftmost elements, which on a flat pattern is its whole spine
     /// (#23), so it steps down rather than recursing.
-    fn detectFirstUnboundedClass(node: *ast.Node) ?[256]bool {
+    fn detectFirstUnboundedClass(node: *ast.Node, flags: common.CompileFlags) ?[256]bool {
         var current = node;
         while (true) switch (current.node_type) {
             .concat => current = current.data.concat.left,
@@ -458,18 +478,18 @@ pub const Optimizer = struct {
                 if (current.data.group.mod != null) return null;
                 current = current.data.group.child;
             },
-            else => return detectFirstUnboundedClassAtom(current),
+            else => return detectFirstUnboundedClassAtom(current, flags),
         };
     }
 
-    fn detectFirstUnboundedClassAtom(node: *ast.Node) ?[256]bool {
+    fn detectFirstUnboundedClassAtom(node: *ast.Node, flags: common.CompileFlags) ?[256]bool {
         return switch (node.node_type) {
-            .plus => if (node.data.plus.greedy) classTableOf(node.data.plus.child) else null,
-            .star => if (node.data.star.greedy) classTableOf(node.data.star.child) else null,
+            .plus => if (node.data.plus.greedy) classTableOf(node.data.plus.child, flags) else null,
+            .star => if (node.data.star.greedy) classTableOf(node.data.star.child, flags) else null,
             .repeat => blk: {
                 const r = node.data.repeat;
                 if (!r.greedy or r.bounds.max != null) break :blk null;
-                break :blk classTableOf(r.child);
+                break :blk classTableOf(r.child, flags);
             },
             else => null,
         };

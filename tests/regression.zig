@@ -1958,3 +1958,38 @@ test "regression: PCRE mode keeps loop captures and refers to the first set dupl
         }
     }
 }
+
+test "regression: dfaFailSkip does not skip matches past leading unbounded class" {
+    const allocator = std.testing.allocator;
+    const Case = struct {
+        pattern: []const u8,
+        input: []const u8,
+        flags: @import("regex").common.CompileFlags = .{},
+        want: []const u8,
+        want_start: usize,
+    };
+    const cases = [_]Case{
+        .{ .pattern = "\\w+\\s+\\w+:", .input = "foo bar baz:", .want = "bar baz:", .want_start = 4 },
+        .{ .pattern = "\\w+-\\w+:", .input = "foo-bar-baz:", .want = "bar-baz:", .want_start = 4 },
+        .{ .pattern = "[0-9]+\\.[0-9]+:", .input = "1.2.3:", .want = "2.3:", .want_start = 2 },
+        .{ .pattern = "[a-z]+1[a-z]2", .input = "a1a1a2", .want = "a1a2", .want_start = 2 },
+        .{ .pattern = "[^a]+a[^a]+b", .input = "xxAxxaXXb", .flags = .{ .case_insensitive = true }, .want = "xxaXXb", .want_start = 3 },
+    };
+    for (cases) |c| {
+        var re = try Regex.compileWithFlags(allocator, c.pattern, c.flags);
+        defer re.deinit();
+        try std.testing.expect(try re.isMatch(c.input));
+        var m = (try re.find(c.input)) orelse return error.TestExpectedMatch;
+        defer m.deinit(allocator);
+        try std.testing.expectEqualStrings(c.want, m.slice);
+        try std.testing.expectEqual(c.want_start, m.start);
+        try std.testing.expectEqual(@as(usize, 1), try re.count(c.input));
+        const all = try re.findAll(allocator, c.input);
+        defer {
+            for (all) |*item| item.deinit(allocator);
+            allocator.free(all);
+        }
+        try std.testing.expectEqual(@as(usize, 1), all.len);
+        try std.testing.expectEqualStrings(c.want, all[0].slice);
+    }
+}

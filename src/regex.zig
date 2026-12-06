@@ -203,7 +203,7 @@ pub const Regex = struct {
 
         // Analyze AST for optimizations
         var opt = optimizer.Optimizer.init(allocator);
-        var opt_info = try opt.analyze(tree.root);
+        var opt_info = try opt.analyzeWithFlags(tree.root, flags);
         errdefer opt_info.deinit(allocator);
 
         // Under `i`, the AST-derived byte prefilter is case-sensitive. Fold the
@@ -800,17 +800,18 @@ pub const Regex = struct {
 
     /// Next start to try after a failed DFA match at `scan`, where `stop` is the
     /// position the DFA halted at. When the pattern begins with an unbounded
-    /// greedy class, the DFA dies exactly at that class's run end, so we can jump
-    /// straight to `stop` (no rescan) — no start within the run can match. Other
-    /// patterns advance by one.
-    ///
-    /// This is unsound when the pattern carries assertions: a position-dependent
-    /// constraint (e.g. a trailing `$`) can make a *later* start inside the run
-    /// match where an earlier one failed — `\w+\s+\w+$` on "fn fn fn" matches at
-    /// offset 3 though offset 0 fails. So the skip is restricted to assertion-free
-    /// patterns.
-    fn dfaFailSkip(self: *const Regex, scan: usize, stop: usize) usize {
-        if (!self.opt_info.has_assertions and self.opt_info.first_unbounded_class != null) return @max(stop, scan + 1);
+    /// greedy class and has no assertions, no start within the leading run of
+    /// that class can match if `scan` failed, so we skip only those leading-class
+    /// bytes (never past `stop` or into later atoms of the pattern).
+    fn dfaFailSkip(self: *const Regex, input: []const u8, scan: usize, stop: usize) usize {
+        if (!self.opt_info.has_assertions) {
+            if (self.opt_info.first_unbounded_class) |*cls| {
+                var s = scan;
+                const limit = @min(stop, input.len);
+                while (s < limit and cls[input[s]]) s += 1;
+                if (s > scan) return s;
+            }
+        }
         return scan + 1;
     }
 
@@ -892,7 +893,7 @@ pub const Regex = struct {
                     found_end = end;
                     break;
                 }
-                scan = self.dfaFailSkip(scan, sc.stop);
+                scan = self.dfaFailSkip(input, scan, sc.stop);
             }
             const end = found_end orelse break;
             n += 1;
@@ -931,7 +932,7 @@ pub const Regex = struct {
                 }
             }
             // No match at scan (DFA and NFA agree); skip the leading run if any.
-            scan = self.dfaFailSkip(scan, sc.stop);
+            scan = self.dfaFailSkip(input, scan, sc.stop);
         }
         return null;
     }
@@ -963,7 +964,7 @@ pub const Regex = struct {
                     matched_end = end;
                     break;
                 }
-                scan = self.dfaFailSkip(scan, sc.stop);
+                scan = self.dfaFailSkip(input, scan, sc.stop);
             }
             const end = matched_end orelse break;
             if (v) |*vv| {
