@@ -2573,7 +2573,7 @@ pub const Regex = struct {
                     var idx: usize = 0;
                     var overflow = false;
                     while (j < replacement.len and replacement[j] >= '0' and replacement[j] <= '9') : (j += 1) {
-                        const d = replacement[j] - '0';
+                        const d: usize = replacement[j] - '0';
                         if (idx > (std.math.maxInt(usize) - d) / 10) {
                             overflow = true;
                         } else {
