@@ -3,7 +3,7 @@ const Io = std.Io;
 const regex = @import("regex");
 
 const usage_text =
-    \\Usage: regex [options] <pattern> [input]
+    \\Usage: regex [options] [--] <pattern> [input]
     \\
     \\A fast regex matching tool built with Zig.
     \\
@@ -15,7 +15,10 @@ const usage_text =
     \\  -g           Find all matches (global)
     \\  -i           Case-insensitive matching
     \\  -m           Multiline mode (^ and $ match line boundaries)
-    \\  -r <repl>    Replace matches with <repl> ($0 = full match, $1-$9 = captures)
+    \\  -L           Print lines that match the pattern
+    \\  -c           Print count of lines that match the pattern
+    \\  -r <repl>    Replace matches with <repl> ($0/$& = full match, $1-$9 = captures)
+    \\  --           End of options
     \\  -v           Print version
     \\  -h           Print this help
     \\
@@ -48,11 +51,14 @@ pub fn main(init: std.process.Init) !void {
     var stderr_w = Io.File.stderr().writer(io, &stderr_buf);
     const stderr = &stderr_w.interface;
 
+    var end_of_options = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
-        if (arg.len > 0 and arg[0] == '-') {
-            if (std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "--version")) {
+        if (!end_of_options and arg.len > 0 and arg[0] == '-') {
+            if (std.mem.eql(u8, arg, "--")) {
+                end_of_options = true;
+            } else if (std.mem.eql(u8, arg, "-v") or std.mem.eql(u8, arg, "--version")) {
                 try stdout.print("regex {d}.{d}.{d}\n", .{ regex.version.major, regex.version.minor, regex.version.patch });
                 try stdout.flush();
                 return;
@@ -88,7 +94,17 @@ pub fn main(init: std.process.Init) !void {
             pattern_str = arg;
         } else if (input_str == null) {
             input_str = arg;
+        } else {
+            try stderr.print("error: unexpected argument: {s}\n", .{arg});
+            try stderr.flush();
+            std.process.exit(1);
         }
+    }
+
+    if (line_grep and replacement != null) {
+        try stderr.writeAll("error: -r cannot be combined with -L or -c\n");
+        try stderr.flush();
+        std.process.exit(1);
     }
 
     const pattern = pattern_str orelse {
@@ -96,6 +112,17 @@ pub fn main(init: std.process.Init) !void {
         try stdout.flush();
         return;
     };
+
+    // Compile the pattern before reading stdin so syntax errors fail immediately.
+    var re = regex.Regex.compileWithFlags(allocator, pattern, .{
+        .case_insensitive = case_insensitive,
+        .multiline = multiline,
+    }) catch |err| {
+        try stderr.print("error: invalid pattern: {s}\n", .{@errorName(err)});
+        try stderr.flush();
+        std.process.exit(1);
+    };
+    defer re.deinit();
 
     // Read input from stdin if not provided as argument
     var stdin_alloc: ?[]u8 = null;
@@ -115,16 +142,6 @@ pub fn main(init: std.process.Init) !void {
         stdin_alloc = try result.toOwnedSlice(allocator);
         break :blk stdin_alloc.?;
     };
-
-    var re = regex.Regex.compileWithFlags(allocator, pattern, .{
-        .case_insensitive = case_insensitive,
-        .multiline = multiline,
-    }) catch |err| {
-        try stderr.print("error: invalid pattern: {s}\n", .{@errorName(err)});
-        try stderr.flush();
-        std.process.exit(1);
-    };
-    defer re.deinit();
 
     if (line_count_only) {
         // Count matching lines (the `grep -c` workload). Uses the whole-buffer
@@ -181,7 +198,9 @@ pub fn main(init: std.process.Init) !void {
             };
         defer allocator.free(result);
         try stdout.writeAll(result);
-        try stdout.writeAll("\n");
+        if (input_str != null or result.len == 0 or result[result.len - 1] != '\n') {
+            try stdout.writeAll("\n");
+        }
         try stdout.flush();
     } else if (global) {
         const matches = re.findAll(allocator, input) catch |err| {

@@ -15,10 +15,10 @@ pub fn main() !void {
     const invalid_patterns = [_][]const u8{
         "abc(def", // Unmatched parenthesis
         "abc[def", // Unmatched bracket
-        "abc+(", // Invalid quantifier usage
-        "abc\\q", // Invalid escape sequence
+        "*abc", // Invalid quantifier usage
+        "abc\\", // Trailing escape backslash
         "[z-a]", // Invalid character range
-        "(a(b(c(d(e(f(g(h(i(j(k(l(m(n(o(p(q", // Too many nested groups
+        "(a(b(c(d(e(f(g(h(i(j(k(l(m(n(o(p(q", // Unclosed nested groups
     };
 
     for (invalid_patterns) |pattern| {
@@ -41,7 +41,7 @@ pub fn main() !void {
                 else => ErrorContext.init(RegexError.CompilationFailed, 0, pattern, "Compilation failed"),
             };
 
-            std.debug.print("{any}\n", .{ctx});
+            std.debug.print("{f}\n", .{ctx});
         }
     }
 

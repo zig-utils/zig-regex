@@ -3,7 +3,8 @@ const Regex = @import("regex").Regex;
 const SharedRegex = @import("regex").SharedRegex;
 const RegexCache = @import("regex").RegexCache;
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
     var gpa: std.heap.DebugAllocator(.{ .thread_safe = true }) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
@@ -43,16 +44,20 @@ pub fn main() !void {
         var results = std.atomic.Value(usize).init(0);
         const thread_count = 4;
         var threads: [thread_count]std.Thread = undefined;
+        var spawned: usize = 0;
+        defer for (threads[0..spawned]) |thread| thread.join();
 
         std.debug.print("Launching {d} concurrent threads...\n", .{thread_count});
 
         for (&threads, 0..) |*thread, i| {
             thread.* = try std.Thread.spawn(.{}, Worker.run, .{ &regex, i, &results });
+            spawned += 1;
         }
 
-        for (threads) |thread| {
+        for (threads[0..spawned]) |thread| {
             thread.join();
         }
+        spawned = 0;
 
         std.debug.print("Total matches across all threads: {d}\n\n", .{results.load(.monotonic)});
     }
@@ -84,14 +89,18 @@ pub fn main() !void {
 
         const thread_count = 3;
         var threads: [thread_count]std.Thread = undefined;
+        var spawned: usize = 0;
+        defer for (threads[0..spawned]) |thread| thread.join();
 
         for (&threads, 0..) |*thread, i| {
             thread.* = try std.Thread.spawn(.{}, Worker.run, .{ shared, i });
+            spawned += 1;
         }
 
-        for (threads) |thread| {
+        for (threads[0..spawned]) |thread| {
             thread.join();
         }
+        spawned = 0;
 
         std.debug.print("All threads completed, references released\n\n", .{});
     }
@@ -126,14 +135,18 @@ pub fn main() !void {
 
         const thread_count = 3;
         var threads: [thread_count]std.Thread = undefined;
+        var spawned: usize = 0;
+        defer for (threads[0..spawned]) |thread| thread.join();
 
         for (&threads, 0..) |*thread, i| {
             thread.* = try std.Thread.spawn(.{}, Worker.run, .{ allocator, i });
+            spawned += 1;
         }
 
-        for (threads) |thread| {
+        for (threads[0..spawned]) |thread| {
             thread.join();
         }
+        spawned = 0;
 
         std.debug.print("\n", .{});
     }
@@ -148,9 +161,8 @@ pub fn main() !void {
         defer regex.deinit();
 
         const Worker = struct {
-            fn run(r: *const Regex) usize {
-                // std.time.Timer was removed in zig 0.17-dev; timing is
-                // stubbed out so the example still compiles cleanly.
+            fn run(r: *const Regex, worker_io: std.Io) u64 {
+                const start_ns = std.Io.Clock.awake.now(worker_io).nanoseconds;
                 var count: usize = 0;
                 var i: usize = 0;
                 while (i < 10000) : (i += 1) {
@@ -158,35 +170,41 @@ pub fn main() !void {
                         if (matches) count += 1;
                     } else |_| {}
                 }
-                return 0;
+                const elapsed_ns = std.Io.Clock.awake.now(worker_io).nanoseconds - start_ns;
+                return if (elapsed_ns > 0) @intCast(@divTrunc(elapsed_ns, std.time.ns_per_ms)) else 0;
             }
         };
 
         // Sequential baseline
-        const sequential_time = Worker.run(&regex);
+        const sequential_time = Worker.run(&regex, io);
         std.debug.print("Sequential: 10,000 matches in {d}ms\n", .{sequential_time});
 
         // Parallel execution
         const thread_count = 4;
         var threads: [thread_count]std.Thread = undefined;
-        var times: [thread_count]usize = undefined;
+        var times: [thread_count]u64 = @splat(0);
+        var spawned: usize = 0;
+        defer for (threads[0..spawned]) |thread| thread.join();
 
         const ParallelWorker = struct {
-            fn run(r: *const Regex, time_ptr: *usize) void {
-                time_ptr.* = Worker.run(r);
+            fn run(r: *const Regex, worker_io: std.Io, time_ptr: *u64) void {
+                time_ptr.* = Worker.run(r, worker_io);
             }
         };
 
+        const par_start_ns = std.Io.Clock.awake.now(io).nanoseconds;
         for (&threads, 0..) |*thread, i| {
-            thread.* = try std.Thread.spawn(.{}, ParallelWorker.run, .{ &regex, &times[i] });
+            thread.* = try std.Thread.spawn(.{}, ParallelWorker.run, .{ &regex, io, &times[i] });
+            spawned += 1;
         }
 
-        for (threads) |thread| {
+        for (threads[0..spawned]) |thread| {
             thread.join();
         }
+        spawned = 0;
 
-        // std.time.Timer was removed in zig 0.17-dev; total_parallel is stubbed.
-        const total_parallel: u64 = 0;
+        const par_elapsed_ns = std.Io.Clock.awake.now(io).nanoseconds - par_start_ns;
+        const total_parallel: u64 = if (par_elapsed_ns > 0) @intCast(@divTrunc(par_elapsed_ns, std.time.ns_per_ms)) else 0;
 
         std.debug.print("Parallel ({d} threads): 40,000 matches in {d}ms\n", .{ thread_count, total_parallel });
         std.debug.print("Individual thread times: ", .{});
@@ -238,14 +256,18 @@ pub fn main() !void {
 
         const thread_count = 5;
         var threads: [thread_count]std.Thread = undefined;
+        var spawned: usize = 0;
+        defer for (threads[0..spawned]) |thread| thread.join();
 
         for (&threads, 0..) |*thread, i| {
             thread.* = try std.Thread.spawn(.{}, Worker.run, .{ &email_regex, &phone_regex, &url_regex, i });
+            spawned += 1;
         }
 
-        for (threads) |thread| {
+        for (threads[0..spawned]) |thread| {
             thread.join();
         }
+        spawned = 0;
 
         std.debug.print("\n", .{});
     }

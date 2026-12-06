@@ -170,7 +170,10 @@ pub fn main() !void {
 
         const baseline_time = baseline_profiler.getMetrics().match_time_ns;
         const test_time = test_profiler.getMetrics().match_time_ns;
-        const diff_percent = @as(f64, @floatFromInt(test_time)) / @as(f64, @floatFromInt(baseline_time)) * 100.0 - 100.0;
+        const diff_percent: f64 = if (baseline_time == 0)
+            0.0
+        else
+            @as(f64, @floatFromInt(test_time)) / @as(f64, @floatFromInt(baseline_time)) * 100.0 - 100.0;
 
         std.debug.print("\nBaseline time: {d}μs\n", .{baseline_time / 1000});
         std.debug.print("Test time: {d}μs\n", .{test_time / 1000});

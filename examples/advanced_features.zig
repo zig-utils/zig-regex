@@ -257,50 +257,11 @@ pub fn main() !void {
         std.debug.print("Example 7: Complex Pattern with Builder\n", .{});
         std.debug.print("───────────────────────────────────────────────\n", .{});
 
-        var builder = Builder.init(allocator);
-        defer builder.deinit();
-
-        // Build a pattern for matching IPv4 addresses
+        // Build an anchored IPv4 pattern validating octets 0-255
         std.debug.print("Building IPv4 address pattern:\n", .{});
-
-        _ = try builder.startOfLine();
-
-        // First octet
-        _ = try builder.startNonCapturingGroup();
-        _ = try builder.digit();
-        _ = try builder.repeatRange(1, 3);
-        _ = try builder.endGroup();
-
-        // Dot
-        _ = try builder.literal(".");
-
-        // Second octet
-        _ = try builder.startNonCapturingGroup();
-        _ = try builder.digit();
-        _ = try builder.repeatRange(1, 3);
-        _ = try builder.endGroup();
-
-        // Dot
-        _ = try builder.literal(".");
-
-        // Third octet
-        _ = try builder.startNonCapturingGroup();
-        _ = try builder.digit();
-        _ = try builder.repeatRange(1, 3);
-        _ = try builder.endGroup();
-
-        // Dot
-        _ = try builder.literal(".");
-
-        // Fourth octet
-        _ = try builder.startNonCapturingGroup();
-        _ = try builder.digit();
-        _ = try builder.repeatRange(1, 3);
-        _ = try builder.endGroup();
-
-        _ = try builder.endOfLine();
-
-        const ipv4_pattern = try builder.build();
+        const raw_ipv4 = try Patterns.ipv4(allocator);
+        defer allocator.free(raw_ipv4);
+        const ipv4_pattern = try std.fmt.allocPrint(allocator, "^{s}$", .{raw_ipv4});
         defer allocator.free(ipv4_pattern);
 
         std.debug.print("Built pattern: {s}\n\n", .{ipv4_pattern});

@@ -74,14 +74,17 @@ export fn zig_regex_free(regex: ?*ZigRegex) void {
 /// Check if a pattern matches a string
 ///
 /// Returns 1 if matches, 0 if no match, negative ZigRegexError on error.
-export fn zig_regex_is_match(regex: ?*ZigRegex, input: ?[*:0]const u8) c_int {
+export fn zig_regex_is_match(regex: ?*const ZigRegex, input: ?[*:0]const u8) c_int {
     const r = regex orelse return @intFromEnum(ZigRegexError.null_pointer);
     const inp = input orelse return @intFromEnum(ZigRegexError.null_pointer);
 
     const regex_ptr: *const Regex = @ptrCast(@alignCast(r));
     const input_slice = std.mem.span(inp);
 
-    const result = regex_ptr.isMatch(input_slice) catch return @intFromEnum(ZigRegexError.compile_error);
+    const result = regex_ptr.isMatch(input_slice) catch |err| return switch (err) {
+        error.OutOfMemory => @intFromEnum(ZigRegexError.out_of_memory),
+        else => @intFromEnum(ZigRegexError.compile_error),
+    };
     return if (result) 1 else 0;
 }
 
@@ -89,7 +92,7 @@ export fn zig_regex_is_match(regex: ?*ZigRegex, input: ?[*:0]const u8) c_int {
 ///
 /// Returns NULL if no match or on error.
 /// The returned match must be freed with zig_match_free().
-export fn zig_regex_find(regex: ?*ZigRegex, input: ?[*:0]const u8) ?*ZigMatch {
+export fn zig_regex_find(regex: ?*const ZigRegex, input: ?[*:0]const u8) ?*ZigMatch {
     const r = regex orelse return null;
     const inp = input orelse return null;
 
@@ -118,14 +121,14 @@ export fn zig_regex_find(regex: ?*ZigRegex, input: ?[*:0]const u8) ?*ZigMatch {
 /// Get the matched substring (null-terminated, owned by the match).
 ///
 /// Returns NULL if match is NULL.
-export fn zig_match_get_text(match: ?*ZigMatch) ?[*:0]const u8 {
+export fn zig_match_get_text(match: ?*const ZigMatch) ?[*:0]const u8 {
     const m = match orelse return null;
     const match_ptr: *const CMatch = @ptrCast(@alignCast(m));
     return match_ptr.text_z.ptr;
 }
 
 /// Get the start position of a match (-1 on null or overflow)
-export fn zig_match_get_start(match: ?*ZigMatch) c_int {
+export fn zig_match_get_start(match: ?*const ZigMatch) c_int {
     const m = match orelse return -1;
     const match_ptr: *const CMatch = @ptrCast(@alignCast(m));
     if (match_ptr.match.start > std.math.maxInt(c_int)) return -1;
@@ -133,7 +136,7 @@ export fn zig_match_get_start(match: ?*ZigMatch) c_int {
 }
 
 /// Get the end position of a match (-1 on null or overflow)
-export fn zig_match_get_end(match: ?*ZigMatch) c_int {
+export fn zig_match_get_end(match: ?*const ZigMatch) c_int {
     const m = match orelse return -1;
     const match_ptr: *const CMatch = @ptrCast(@alignCast(m));
     if (match_ptr.match.end > std.math.maxInt(c_int)) return -1;
@@ -188,20 +191,20 @@ pub fn generateHeader(writer: anytype) !void {
         \\/* Free a compiled regex */
         \\void zig_regex_free(ZigRegex* regex);
         \\
-        \\/* Check if pattern matches string (returns 1=match, 0=no match, -1=error) */
-        \\int zig_regex_is_match(ZigRegex* regex, const char* input);
+        \\/* Check if pattern matches string (returns 1=match, 0=no match, < 0=error code) */
+        \\int zig_regex_is_match(const ZigRegex* regex, const char* input);
         \\
         \\/* Find first match in string (returns NULL if no match) */
-        \\ZigMatch* zig_regex_find(ZigRegex* regex, const char* input);
+        \\ZigMatch* zig_regex_find(const ZigRegex* regex, const char* input);
         \\
         \\/* Get matched text from match result */
-        \\const char* zig_match_get_text(ZigMatch* match);
+        \\const char* zig_match_get_text(const ZigMatch* match);
         \\
         \\/* Get start position of match */
-        \\int zig_match_get_start(ZigMatch* match);
+        \\int zig_match_get_start(const ZigMatch* match);
         \\
         \\/* Get end position of match */
-        \\int zig_match_get_end(ZigMatch* match);
+        \\int zig_match_get_end(const ZigMatch* match);
         \\
         \\/* Free a match result */
         \\void zig_match_free(ZigMatch* match);
