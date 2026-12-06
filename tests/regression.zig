@@ -2498,3 +2498,36 @@ test "regression: \\Z matches end of text or before final newline, unlike \\z" {
         try std.testing.expectError(error.UnsupportedByProgram, program_mod.Program.compile(allocator, "abc\\Z", .{ .bytes = true }));
     }
 }
+
+test "regression: ECMAScript lazy bounded repeat priority and negated ASCII class UTF-8 codepoints" {
+    const allocator = std.testing.allocator;
+
+    // Nested optional copies under ECMAScript preserve lazy {0,2}? priority:
+    // copy1='a' + copy2='a' + 'b' ("aab") beats copy1='aab' + 'b' ("aabb").
+    {
+        var re = try Regex.compileWithFlags(allocator, "(?:a|aab){0,2}?b", .{ .ecmascript = true });
+        defer re.deinit();
+        const m = (try re.find("aabb")) orelse return error.TestExpectedMatch;
+        try std.testing.expectEqualStrings("aab", m.slice);
+    }
+
+    // Negated ASCII classes ([^a], \D, \W) in UTF-8 mode must match the whole
+    // multi-byte code point "é" (2 bytes), not just its lead byte 0xC3.
+    for ([_][]const u8{ "[^a]", "\\D", "\\W" }) |pat| {
+        var re = try Regex.compile(allocator, pat);
+        defer re.deinit();
+        const m = (try re.find("é")) orelse return error.TestExpectedMatch;
+        try std.testing.expectEqual(@as(usize, 0), m.start);
+        try std.testing.expectEqual(@as(usize, 2), m.end);
+        try std.testing.expectEqualStrings("é", m.slice);
+    }
+
+    // In bytes mode, [^a] still matches a single raw byte (0..1).
+    {
+        var re = try Regex.compileWithFlags(allocator, "[^a]", .{ .bytes = true });
+        defer re.deinit();
+        const m = (try re.find("é")) orelse return error.TestExpectedMatch;
+        try std.testing.expectEqual(@as(usize, 0), m.start);
+        try std.testing.expectEqual(@as(usize, 1), m.end);
+    }
+}

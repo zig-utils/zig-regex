@@ -181,7 +181,7 @@ pub const Optimizer = struct {
 
         // Single repeated-atom fast path (greedy, min >= 1), including the
         // common anchored wrapper `^ atom+ $`.
-        info.repeat_atom = detectRepeatAtom(anchoredCore(root) orelse root);
+        info.repeat_atom = detectRepeatAtom(anchoredCore(root) orelse root, flags);
         info.unicode_repeat_atom = detectUnicodeRepeatAtom(anchoredCore(root) orelse root);
 
         // Leading unbounded greedy class (for the DFA-search run-skip).
@@ -450,8 +450,9 @@ pub const Optimizer = struct {
             },
             .char_class => {
                 const cc = node.data.char_class;
+                const limit: usize = if (!flags.bytes and cc.negated) 128 else 256;
                 var b: usize = 0;
-                while (b < 256) : (b += 1) {
+                while (b < limit) : (b += 1) {
                     const matched = if (flags.case_insensitive) cc.matchesCI(@intCast(b)) else cc.matches(@intCast(b));
                     if (matched) t[b] = true;
                 }
@@ -549,7 +550,7 @@ pub const Optimizer = struct {
     /// Detect a whole-pattern single greedy-repeated byte atom (min >= 1). Lazy
     /// quantifiers, nullable quantifiers (`*`, `?`, `{0,n}`), and non-byte atoms
     /// (Unicode property / set classes) are rejected — they keep NFA semantics.
-    fn detectRepeatAtom(root: *ast.Node) ?OptimizationInfo.RepeatAtom {
+    fn detectRepeatAtom(root: *ast.Node, flags: common.CompileFlags) ?OptimizationInfo.RepeatAtom {
         var node = root;
         var min: usize = 1;
         var max: ?usize = 1;
@@ -575,6 +576,9 @@ pub const Optimizer = struct {
             .literal => table[node.data.literal] = true,
             .char_class => {
                 const cc = node.data.char_class;
+                // In UTF-8 mode, negated ASCII classes (`[^a]`, `\D`, `\W`) match
+                // full UTF-8 code points via the NFA rather than single bytes.
+                if (!flags.bytes and cc.negated) return null;
                 negated = cc.negated;
                 // Positive membership (ranges only); negation applied at match.
                 const positive = common.CharClass{ .ranges = cc.ranges, .negated = false };

@@ -857,7 +857,7 @@ pub const Compiler = struct {
     /// rules, and so does an atom with captures, whose last iteration a
     /// capture reports.
     fn nestsOptionalCopies(self: *Compiler, atom: *ast.Node) !bool {
-        if (self.flags.ecmascript) return false;
+        if (self.flags.ecmascript) return true;
         const captures = try self.captureIndicesIn(atom);
         defer self.allocator.free(captures);
         return captures.len == 0;
@@ -866,30 +866,84 @@ pub const Compiler = struct {
     /// `count` (at least 1) optional copies of `atom`, nested: each copy is
     /// followed by an optional rest, built from the innermost copy out. A
     /// greedy repeat tries the copy before skipping; a lazy one skips first.
+    /// All levels share a single `accept` state. Under ECMAScript, each copy
+    /// carries RepeatMatcher's capture-clearing & non-empty-iteration guard.
     fn compileNestedOptionals(self: *Compiler, atom: *ast.Node, count: usize, greedy: bool) !Fragment {
-        var rest = try self.compileOptional(atom, greedy);
-        var k: usize = 1;
+        const accept = try self.nfa.addState();
+        var rest_start: StateId = accept;
+        var k: usize = 0;
         while (k < count) : (k += 1) {
             const copy = try self.compileNode(atom);
-            try self.nfa.getState(copy.accept).addTransition(Transition.epsilon(rest.start));
+            try self.nfa.getState(copy.accept).addTransition(Transition.epsilon(rest_start));
             const start = try self.nfa.addState();
-            const accept = try self.nfa.addState();
             const start_state = self.nfa.getState(start);
-            if (greedy) {
+            if (self.flags.ecmascript) {
+                const loop = self.newLoop(self.nfa.getState(copy.accept));
+                if (greedy) {
+                    try self.addIterationTransition(start_state, copy.start, atom, loop);
+                    try start_state.addTransition(Transition.epsilon(accept));
+                } else {
+                    try start_state.addTransition(Transition.epsilon(accept));
+                    try self.addIterationTransition(start_state, copy.start, atom, loop);
+                }
+            } else if (greedy) {
                 try start_state.addTransition(Transition.epsilon(copy.start));
                 try start_state.addTransition(Transition.epsilon(accept));
             } else {
                 try start_state.addTransition(Transition.epsilon(accept));
                 try start_state.addTransition(Transition.epsilon(copy.start));
             }
-            try self.nfa.getState(rest.accept).addTransition(Transition.epsilon(accept));
-            rest = .{ .start = start, .accept = accept };
+            rest_start = start;
         }
-        return rest;
+        return .{ .start = rest_start, .accept = accept };
+    }
+
+    fn allAsciiRanges(ranges: []const common.CharRange) bool {
+        for (ranges) |r| {
+            if (r.end >= 0x80) return false;
+        }
+        return true;
     }
 
     /// Compile character class
     fn compileCharClass(self: *Compiler, char_class: common.CharClass) !Fragment {
+        // In non-bytes (UTF-8) mode, a negated ASCII class (`[^a]`, `\D`, `\W`)
+        // must match a full UTF-8 code point (e.g. 2-byte "é") rather than a
+        // single raw byte. Lower its complement over [0, max] via UTF-8 ranges.
+        if (!self.flags.bytes and char_class.negated and allAsciiRanges(char_class.ranges)) {
+            const folded = if (self.foldsCase())
+                try caseFoldByteRanges(self.allocator, char_class.ranges, true)
+            else
+                char_class;
+            defer if (self.foldsCase()) self.allocator.free(folded.ranges);
+
+            var excluded: [128]bool = @splat(false);
+            for (folded.ranges) |r| {
+                var b: usize = r.start;
+                const top: usize = @min(@as(usize, r.end), 127);
+                while (b <= top) : (b += 1) excluded[b] = true;
+            }
+            const max: u21 = if (!self.flags.ecmascript or self.flags.unicode or self.flags.unicode_sets) 0x10FFFF else 0xFFFF;
+            var cp_ranges: [66]ast.Node.CpRange = undefined;
+            var n: usize = 0;
+            var cp: u21 = 0;
+            while (cp < 128) {
+                while (cp < 128 and excluded[cp]) cp += 1;
+                if (cp >= 128) break;
+                const lo = cp;
+                while (cp < 128 and !excluded[cp]) cp += 1;
+                cp_ranges[n] = .{ .lo = lo, .hi = cp - 1 };
+                n += 1;
+            }
+            if (n > 0 and cp_ranges[n - 1].hi == 127) {
+                cp_ranges[n - 1].hi = max;
+            } else {
+                cp_ranges[n] = .{ .lo = 0x80, .hi = max };
+                n += 1;
+            }
+            return self.compileCodepointRanges(cp_ranges[0..n]);
+        }
+
         // Under `i`, fold the class so it matches both cases case-sensitively.
         if (self.foldsCase()) {
             const folded = try caseFoldByteRanges(self.allocator, char_class.ranges, char_class.negated);
