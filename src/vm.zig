@@ -357,7 +357,10 @@ pub const VM = struct {
                     else => false,
                 };
                 if (!follow or visited[transition.to]) continue;
-                var next = try self.cloneThread(frame.thread);
+                var next = self.cloneThread(frame.thread) catch |err| {
+                    self.freeThread(&frame.thread);
+                    return err;
+                };
                 next.state = transition.to;
                 self.applyTransitionCaptures(&next, transition, pos);
                 var chain = frame.chain;
@@ -455,48 +458,28 @@ pub const VM = struct {
             }
         }
 
-        try current_threads.append(self.allocator, initial_thread);
+        current_threads.append(self.allocator, initial_thread) catch |err| {
+            self.freeThread(&initial_thread);
+            return err;
+        };
 
         // Process epsilon closures for initial state
         try self.addEpsilonClosure(&current_threads, start_pos, input, visited_buf);
 
         var pos = start_pos;
-        var last_match: ?MatchResult = null;
+        var best_end: ?usize = null;
+        var best: Thread = undefined;
+        defer if (best_end != null) self.freeThread(&best);
 
         while (pos <= input.len) {
             // Check if any thread is in an accepting state - save it but continue for greedy matching
             for (current_threads.items) |*thread| {
                 const state = self.nfa.getState(thread.state);
                 if (state.is_accepting) {
-                    // Free previous match if any
-                    if (last_match) |*prev| {
-                        self.allocator.free(prev.captures);
-                    }
-
-                    // Save this match (might be overwritten by a longer match).
-                    // Every capture slot is initialized — a group that did not
-                    // participate stays `matched=false` (rather than holding
-                    // uninitialized memory).
-                    var captures = try self.allocator.alloc(Capture, self.num_captures);
-                    for (0..self.num_captures) |i| {
-                        captures[i] = Capture{ .start = 0, .end = 0, .text = "", .matched = false };
-                        if (thread.capture_starts[i]) |cap_start| {
-                            if (thread.capture_ends[i]) |cap_end| {
-                                captures[i] = Capture{
-                                    .start = cap_start,
-                                    .end = cap_end,
-                                    .text = input[cap_start..cap_end],
-                                    .matched = true,
-                                };
-                            }
-                        }
-                    }
-
-                    last_match = MatchResult{
-                        .start = start_pos,
-                        .end = pos,
-                        .captures = captures,
-                    };
+                    const cloned = try self.cloneThread(thread.*);
+                    if (best_end != null) self.freeThread(&best);
+                    best = cloned;
+                    best_end = pos;
                     break; // Found at least one, continue to see if we can match more
                 }
             }
@@ -529,7 +512,10 @@ pub const VM = struct {
                         new_thread.state = transition.to;
                         self.applyTransitionCaptures(&new_thread, transition, pos + 1);
 
-                        try next_threads.append(self.allocator, new_thread);
+                        next_threads.append(self.allocator, new_thread) catch |err| {
+                            self.freeThread(&new_thread);
+                            return err;
+                        };
                     }
                 }
             }
@@ -547,20 +533,30 @@ pub const VM = struct {
 
             pos += 1;
 
-            // No live threads remain. matchAt only ever seeds the start-state
-            // thread (at start_pos), and threads can only be spawned by cloning
-            // existing ones, so once the set is empty no further match can
-            // begin from this start_pos — the longest match found so far
-            // (last_match) is final. Without this break the loop walks every
-            // remaining byte doing nothing; because findAll restarts matchAt
-            // per match, that dead-walk is what makes findAll O(n^2). Any
-            // accepting state reached on the consumed input was already
-            // recorded by the accept check at the top of the loop.
             if (current_threads.items.len == 0) break;
         }
 
         // Return the last (longest) match we found
-        return last_match;
+        const end_pos = best_end orelse return null;
+        const captures = try self.allocator.alloc(Capture, self.num_captures);
+        for (0..self.num_captures) |i| {
+            captures[i] = Capture{ .start = 0, .end = 0, .text = "", .matched = false };
+            if (best.capture_starts[i]) |cap_start| {
+                if (best.capture_ends[i]) |cap_end| {
+                    captures[i] = Capture{
+                        .start = cap_start,
+                        .end = cap_end,
+                        .text = input[cap_start..cap_end],
+                        .matched = true,
+                    };
+                }
+            }
+        }
+        return MatchResult{
+            .start = start_pos,
+            .end = end_pos,
+            .captures = captures,
+        };
     }
 
     /// Find the first match anywhere in the input
@@ -625,7 +621,10 @@ pub const VM = struct {
                     new_thread.state = transition.to;
                     self.applyTransitionCaptures(&new_thread, transition, pos);
 
-                    try threads.append(self.allocator, new_thread);
+                    threads.append(self.allocator, new_thread) catch |err| {
+                        self.freeThread(&new_thread);
+                        return err;
+                    };
                     // Don't recurse immediately - let addEpsilonClosure handle it iteratively
                 },
                 .literal_assertion => {
@@ -633,7 +632,10 @@ pub const VM = struct {
                     var next = try self.cloneThread(thread);
                     next.state = transition.to;
                     self.applyTransitionCaptures(&next, transition, pos);
-                    try threads.append(self.allocator, next);
+                    threads.append(self.allocator, next) catch |err| {
+                        self.freeThread(&next);
+                        return err;
+                    };
                 },
                 .anchor => {
                     const anchor_type = transition.data.anchor;
@@ -655,7 +657,10 @@ pub const VM = struct {
                         new_thread.state = transition.to;
                         self.applyTransitionCaptures(&new_thread, transition, pos);
 
-                        try threads.append(self.allocator, new_thread);
+                        threads.append(self.allocator, new_thread) catch |err| {
+                            self.freeThread(&new_thread);
+                            return err;
+                        };
                         // Don't recurse immediately - let addEpsilonClosure handle it iteratively
                     }
                 },
