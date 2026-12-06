@@ -142,7 +142,7 @@ pub const Optimizer = struct {
 
         // Calculate min/max lengths
         info.min_length = try self.calculateMinLength(root);
-        info.max_length = try self.calculateMaxLength(root);
+        info.max_length = try self.calculateMaxLength(root, flags);
 
         // Exact-literal fast path: the entire pattern is a fixed string.
         if (try self.isExactLiteral(root)) {
@@ -516,15 +516,15 @@ pub const Optimizer = struct {
     }
 
     fn hasLeadingStartAnchor(node: *ast.Node) bool {
-        const core = stripTrailingEnd(node) orelse node;
-        if (isStartAnchor(core)) return true;
-        return core.node_type == .concat and isStartAnchor(core.data.concat.left);
+        var cur = node;
+        while (cur.node_type == .concat) cur = cur.data.concat.left;
+        return isStartAnchor(cur);
     }
 
     fn hasTrailingEndAnchor(node: *ast.Node) bool {
-        const core = stripLeadingStart(node) orelse node;
-        if (isEndAnchor(core)) return true;
-        return core.node_type == .concat and isEndAnchor(core.data.concat.right);
+        var cur = node;
+        while (cur.node_type == .concat) cur = cur.data.concat.right;
+        return isEndAnchor(cur);
     }
 
     fn anchoredCore(node: *ast.Node) ?*ast.Node {
@@ -673,12 +673,25 @@ pub const Optimizer = struct {
                 return collectFirstBytes(current, set);
             },
             .alternation => {
-                const a = node.data.alternation;
-                const ls = collectFirstBytes(a.left, set);
-                if (ls == .fail) return .fail;
-                const rs = collectFirstBytes(a.right, set);
-                if (rs == .fail) return .fail;
-                return if (ls == .ok_nullable or rs == .ok_nullable) .ok_nullable else .ok_consumed;
+                // Walk the alternation spine iteratively so wide alternations
+                // never overflow the stack.
+                var cur = node;
+                var nullable = false;
+                while (cur.node_type == .alternation) {
+                    const a = cur.data.alternation;
+                    switch (collectFirstBytes(a.left, set)) {
+                        .fail => return .fail,
+                        .ok_nullable => nullable = true,
+                        .ok_consumed => {},
+                    }
+                    cur = a.right;
+                }
+                switch (collectFirstBytes(cur, set)) {
+                    .fail => return .fail,
+                    .ok_nullable => nullable = true,
+                    .ok_consumed => {},
+                }
+                return if (nullable) .ok_nullable else .ok_consumed;
             },
             .plus => {
                 // Requires >= 1 child match: inherits the child's status.
@@ -699,7 +712,10 @@ pub const Optimizer = struct {
                 // {0,..} is nullable; {1,..} inherits the child's status.
                 return if (r.bounds.min == 0) .ok_nullable else cs;
             },
-            .group => return collectFirstBytes(node.data.group.child, set),
+            .group => {
+                if (node.data.group.mod != null) return .fail;
+                return collectFirstBytes(node.data.group.child, set);
+            },
             // Anchors / empty don't consume — transparent, continue past them.
             .anchor, .empty => return .ok_nullable,
             // A lowerable `class_set` (`\s`, `\S`, `/v` brackets) consumes one
@@ -841,6 +857,60 @@ pub const Optimizer = struct {
         return self.calculateMinLength(node);
     }
 
+    fn classSetHasEmptyString(cs: *const ast.Node.ClassSet) bool {
+        if (cs.negated) return false;
+        switch (cs.op) {
+            .union_ => {
+                for (cs.items) |item| switch (item) {
+                    .string => |s| if (s.len == 0) return true,
+                    .nested => |sub| if (classSetHasEmptyString(sub)) return true,
+                    else => {},
+                };
+                return false;
+            },
+            .intersection => {
+                if (cs.items.len == 0) return false;
+                for (cs.items) |item| {
+                    const has = switch (item) {
+                        .string => |s| s.len == 0,
+                        .nested => |sub| classSetHasEmptyString(sub),
+                        else => false,
+                    };
+                    if (!has) return false;
+                }
+                return true;
+            },
+            .difference => {
+                if (cs.items.len == 0) return false;
+                const first_has = switch (cs.items[0]) {
+                    .string => |s| s.len == 0,
+                    .nested => |sub| classSetHasEmptyString(sub),
+                    else => false,
+                };
+                if (!first_has) return false;
+                for (cs.items[1..]) |item| {
+                    const sub_has = switch (item) {
+                        .string => |s| s.len == 0,
+                        .nested => |sub| classSetHasEmptyString(sub),
+                        else => false,
+                    };
+                    if (sub_has) return false;
+                }
+                return true;
+            },
+        }
+    }
+
+    fn classSetMayMatchStrings(cs: *const ast.Node.ClassSet) bool {
+        if (cs.negated) return false;
+        for (cs.items) |item| switch (item) {
+            .string => return true,
+            .nested => |sub| if (classSetMayMatchStrings(sub)) return true,
+            else => {},
+        };
+        return false;
+    }
+
     fn calculateMinLength(self: *Optimizer, node: *ast.Node) !usize {
         var work: std.ArrayList(Step) = .empty;
         defer work.deinit(self.allocator);
@@ -851,7 +921,8 @@ pub const Optimizer = struct {
             const n = step.node;
             if (step.phase == .visit) {
                 switch (n.node_type) {
-                    .literal, .any, .char_class, .unicode_property, .class_set => values.append(self.allocator, 1) catch |err| return err,
+                    .literal, .any, .char_class, .unicode_property => values.append(self.allocator, 1) catch |err| return err,
+                    .class_set => values.append(self.allocator, if (classSetHasEmptyString(n.data.class_set)) 0 else 1) catch |err| return err,
                     .star, .optional, .lookahead, .lookbehind, .backref, .anchor, .empty => values.append(self.allocator, 0) catch |err| return err,
                     // Pass-through and combining nodes revisit themselves once
                     // their children's values are on the value stack.
@@ -887,7 +958,7 @@ pub const Optimizer = struct {
 
     /// Longest input the pattern can match, or null when unbounded. Iterative
     /// for the reason `calculateMinLength` documents.
-    fn calculateMaxLength(self: *Optimizer, node: *ast.Node) !?usize {
+    fn calculateMaxLength(self: *Optimizer, node: *ast.Node, flags: common.CompileFlags) !?usize {
         var work: std.ArrayList(Step) = .empty;
         defer work.deinit(self.allocator);
         var values: std.ArrayList(?usize) = .empty;
@@ -897,8 +968,10 @@ pub const Optimizer = struct {
             const n = step.node;
             if (step.phase == .visit) {
                 switch (n.node_type) {
-                    .literal, .any, .char_class => values.append(self.allocator, 1) catch |err| return err,
-                    .unicode_property, .class_set => values.append(self.allocator, 4) catch |err| return err, // up to a 4-byte UTF-8 code point
+                    .literal, .char_class => values.append(self.allocator, 1) catch |err| return err,
+                    .any => values.append(self.allocator, if (flags.bytes) 1 else 6) catch |err| return err,
+                    .unicode_property => values.append(self.allocator, 6) catch |err| return err, // up to 4-byte UTF-8 or 6-byte WTF-8 surrogate pair
+                    .class_set => values.append(self.allocator, if (classSetMayMatchStrings(n.data.class_set)) null else 6) catch |err| return err,
                     .lookahead, .lookbehind, .anchor, .empty => values.append(self.allocator, 0) catch |err| return err,
                     .star, .plus, .backref => values.append(self.allocator, null) catch |err| return err, // unbounded
                     .optional => self.pushChildFirst(&work, n, n.data.optional.child) catch |err| return err,

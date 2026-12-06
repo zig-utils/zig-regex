@@ -2130,3 +2130,27 @@ test "regression: matcherWithScratchAllocator uses scratch allocator for VM capt
     try std.testing.expectEqualStrings("aaa", m.captures[0]);
     try std.testing.expectEqualStrings("bb", m.captures[1]);
 }
+
+test "regression: requiredFactors preserves compile_flags under scoped_modes and firstBytes bails on inline (?i:)" {
+    const allocator = std.testing.allocator;
+    {
+        var re = try Regex.compileWithoutCaptures(allocator, "foo(?s:.*)bar", .{ .bytes = true, .case_insensitive = true });
+        defer re.deinit();
+        var f = (try re.requiredFactors(allocator, .{})) orelse return error.TestExpectedMatch;
+        defer f.deinit(allocator);
+        try std.testing.expect(f.prefix != null and f.prefix.?.case_folded);
+        try std.testing.expect(f.suffix != null and f.suffix.?.case_folded);
+    }
+    {
+        var re = try Regex.compile(allocator, "(?i:abc)");
+        defer re.deinit();
+        try std.testing.expect(re.firstByte() == null);
+        try std.testing.expect(re.firstBytes() == null);
+    }
+    {
+        var re = try Regex.compile(allocator, "^hello$");
+        defer re.deinit();
+        try std.testing.expect(re.opt_info.anchored_start);
+        try std.testing.expect(re.opt_info.anchored_end);
+    }
+}

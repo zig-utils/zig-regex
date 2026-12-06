@@ -95,6 +95,8 @@ pub const Regex = struct {
     engine_type: EngineType,
     capture_count: usize,
     flags: common.CompileFlags,
+    /// Original user compile flags (preserved when `scoped_modes` replaces `flags` for NFA execution).
+    compile_flags: common.CompileFlags = .{},
     opt_info: optimizer.OptimizationInfo,
     named_captures: std.StringHashMap(usize), // name -> capture_index mapping
     named_capture_list: []NamedCapture,
@@ -289,6 +291,7 @@ pub const Regex = struct {
                 .engine_type = .backtracking,
                 .capture_count = tree.capture_count,
                 .flags = flags,
+                .compile_flags = flags,
                 .opt_info = opt_info,
                 .named_captures = named_captures,
                 .named_capture_list = try named_capture_list.toOwnedSlice(allocator),
@@ -339,6 +342,7 @@ pub const Regex = struct {
                 .engine_type = .thompson_nfa,
                 .capture_count = capture_count,
                 .flags = if (scoped_modes) compiler.Compiler.scopedModesFlags(flags) else flags,
+                .compile_flags = flags,
                 .opt_info = opt_info,
                 .named_captures = named_captures,
                 .named_capture_list = owned_named_capture_list,
@@ -395,7 +399,7 @@ pub const Regex = struct {
     /// The literal strings every match must contain (see `factors`), or null
     /// when none of at least `options.min_len` bytes exists.
     pub fn requiredFactors(self: *const Regex, allocator: std.mem.Allocator, options: factors.Options) !?factors.Factors {
-        return factors.requiredFactors(allocator, self.pattern, self.flags, options);
+        return factors.requiredFactors(allocator, self.pattern, self.compile_flags, options);
     }
 
     /// Cap the work one search may do on the backtracking engine: the steps
@@ -2163,9 +2167,10 @@ pub const Regex = struct {
         _ = self;
         if (input.len == 0) return false;
         if (req.len >= 2) return true;
-        // Single byte: only worthwhile when it occurs in well under one-in-eight
-        // bytes (so most lines are skipped).
-        return countByte(input, req[0]) < @max(input.len / 8, 1);
+        // Single byte: compare against the sampled window (countByte samples at
+        // most `sample_budget` bytes) so inputs > 128 KiB don't bypass the check.
+        const sampled = @min(input.len, sample_budget);
+        return countByte(input, req[0]) < @max(sampled / 8, 1);
     }
 
     pub fn countMatchingLines(self: *const Regex, input: []const u8) !usize {
