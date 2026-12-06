@@ -36,13 +36,16 @@ pub const NamedCaptureRegistry = struct {
             return index;
         }
 
-        // Allocate name and register
+        // Pre-reserve capacity in both maps so neither put can fail and leave a
+        // dangling key / double-free on OOM.
+        try self.name_to_index.ensureUnusedCapacity(1);
+        try self.index_to_name.ensureUnusedCapacity(1);
+
         const name_copy = try self.allocator.dupe(u8, name);
-        errdefer self.allocator.free(name_copy);
 
         const index = self.next_index;
-        try self.name_to_index.put(name_copy, index);
-        try self.index_to_name.put(index, name_copy);
+        self.name_to_index.putAssumeCapacity(name_copy, index);
+        self.index_to_name.putAssumeCapacity(index, name_copy);
 
         self.next_index += 1;
         return index;
@@ -59,7 +62,7 @@ pub const NamedCaptureRegistry = struct {
     }
 
     /// Get total number of named captures
-    pub fn count(self: *NamedCaptureRegistry) usize {
+    pub fn count(self: *const NamedCaptureRegistry) usize {
         return self.name_to_index.count();
     }
 };
