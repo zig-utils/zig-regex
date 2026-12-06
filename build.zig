@@ -41,9 +41,8 @@ pub fn build(b: *std.Build) void {
         // of this module, you will have to make sure to re-export them from
         // the root file.
         .root_source_file = b.path("src/root.zig"),
-        // Later on we'll use this module as the root module of a test executable
-        // which requires us to specify a target.
         .target = target,
+        .optimize = optimize,
     });
 
     // Here we define an executable. An executable needs to have a root module
@@ -117,15 +116,17 @@ pub fn build(b: *std.Build) void {
     const run_arg = b.option([]const u8, "run-arg", "Pass one argument to the run executable") orelse null;
     if (run_arg) |arg| run_cmd.addArg(arg);
 
-    // Creates an executable that will run `test` blocks from the provided module.
-    // Here `mod` needs to define a target, which is why earlier we made sure to
-    // set the releative field.
+    // Creates an executable that will run `test` blocks from src/root.zig.
+    // Use an isolated module so linking libc for c_api.zig tests does not
+    // mutate the exported library module `mod`.
     const mod_tests = b.addTest(.{
-        .root_module = mod,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
     });
-    // c_api.zig uses std.heap.c_allocator which needs libc linked at
-    // test time (refAllDecls pulls it in even though lib users might not).
-    mod_tests.root_module.link_libc = true;
 
     // A run step that will run the test executable.
     const run_mod_tests = b.addRunArtifact(mod_tests);
@@ -369,6 +370,56 @@ pub fn build(b: *std.Build) void {
     });
     const run_named_captures_tests = b.addRunArtifact(named_captures_tests);
 
+    const comprehensive_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/comprehensive.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "regex", .module = mod }},
+        }),
+    });
+    const run_comprehensive_tests = b.addRunArtifact(comprehensive_tests);
+
+    const edge_cases_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/edge_cases.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "regex", .module = mod }},
+        }),
+    });
+    const run_edge_cases_tests = b.addRunArtifact(edge_cases_tests);
+
+    const lookahead_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/lookahead.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "regex", .module = mod }},
+        }),
+    });
+    const run_lookahead_tests = b.addRunArtifact(lookahead_tests);
+
+    const lookbehind_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/lookbehind.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "regex", .module = mod }},
+        }),
+    });
+    const run_lookbehind_tests = b.addRunArtifact(lookbehind_tests);
+
+    const quantifiers_tests = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/quantifiers.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "regex", .module = mod }},
+        }),
+    });
+    const run_quantifiers_tests = b.addRunArtifact(quantifiers_tests);
+
     const fuzz_tests = b.addTest(.{
         .root_module = b.createModule(.{
             .root_source_file = b.path("tests/fuzz.zig"),
@@ -428,6 +479,11 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_program_tests.step);
     test_step.dependOn(&run_bt_tests.step);
     test_step.dependOn(&run_factors_tests.step);
+    test_step.dependOn(&run_comprehensive_tests.step);
+    test_step.dependOn(&run_edge_cases_tests.step);
+    test_step.dependOn(&run_lookahead_tests.step);
+    test_step.dependOn(&run_lookbehind_tests.step);
+    test_step.dependOn(&run_quantifiers_tests.step);
     test_step.dependOn(&run_fuzz_tests.step);
     test_step.dependOn(&run_benchmarks_tests.step);
 
@@ -443,12 +499,18 @@ pub fn build(b: *std.Build) void {
     test_core_step.dependOn(&run_iterator_tests.step);
     test_core_step.dependOn(&run_non_capturing_groups_tests.step);
     test_core_step.dependOn(&run_utf8_unicode_tests.step);
+    test_core_step.dependOn(&run_thread_safety_tests.step);
     test_core_step.dependOn(&run_string_anchors_tests.step);
     test_core_step.dependOn(&run_anchored_search_tests.step);
     test_core_step.dependOn(&run_multiline_dotall_tests.step);
     test_core_step.dependOn(&run_named_captures_tests.step);
     test_core_step.dependOn(&run_lazy_quantifiers_tests.step);
     test_core_step.dependOn(&run_bytes_mode_tests.step);
+    test_core_step.dependOn(&run_comprehensive_tests.step);
+    test_core_step.dependOn(&run_edge_cases_tests.step);
+    test_core_step.dependOn(&run_lookahead_tests.step);
+    test_core_step.dependOn(&run_lookbehind_tests.step);
+    test_core_step.dependOn(&run_quantifiers_tests.step);
 
     test_core_step.dependOn(&run_program_tests.step);
     test_core_step.dependOn(&run_bt_tests.step);
@@ -482,6 +544,7 @@ pub fn build(b: *std.Build) void {
     regression_tests.root_module.link_libc = true;
     const run_regression_tests = b.addRunArtifact(regression_tests);
     test_step.dependOn(&run_regression_tests.step);
+    test_core_step.dependOn(&run_regression_tests.step);
 
     // Stress and edge case tests
     const stress_edge_cases_tests = b.addTest(.{
@@ -510,6 +573,7 @@ pub fn build(b: *std.Build) void {
     });
     const run_advanced_edge_cases_tests = b.addRunArtifact(advanced_edge_cases_tests);
     test_step.dependOn(&run_advanced_edge_cases_tests.step);
+    test_core_step.dependOn(&run_advanced_edge_cases_tests.step);
 
     // Parser and compiler edge cases
     const parser_compiler_edge_cases_tests = b.addTest(.{
@@ -524,6 +588,7 @@ pub fn build(b: *std.Build) void {
     });
     const run_parser_compiler_edge_cases_tests = b.addRunArtifact(parser_compiler_edge_cases_tests);
     test_step.dependOn(&run_parser_compiler_edge_cases_tests.step);
+    test_core_step.dependOn(&run_parser_compiler_edge_cases_tests.step);
 
     // Inline flag groups / scoped modifiers (issue #9)
     const inline_modifiers_tests = b.addTest(.{
@@ -538,8 +603,9 @@ pub fn build(b: *std.Build) void {
     });
     const run_inline_modifiers_tests = b.addRunArtifact(inline_modifiers_tests);
     test_step.dependOn(&run_inline_modifiers_tests.step);
+    test_core_step.dependOn(&run_inline_modifiers_tests.step);
 
-    addLiterals(b, target, optimize, mod, test_step, install_benchmarks);
+    addLiterals(b, target, optimize, mod, test_step, test_core_step, install_benchmarks);
 
     // Just like flags, top level steps are also listed in the `--help` menu.
     //
@@ -571,7 +637,7 @@ pub fn build(b: *std.Build) void {
     const example_step = b.step("example", "Run the basic example");
     example_step.dependOn(&example_run.step);
 
-    addBenchSuite(b, target, mod, test_step, install_benchmarks);
+    addBenchSuite(b, target, optimize, mod, test_step, install_benchmarks);
 
     // Regex API micro-benchmarks (compile once, many small matches).
     const basic_bench = b.addExecutable(.{
@@ -792,6 +858,7 @@ fn addLiterals(
     optimize: std.builtin.OptimizeMode,
     mod: *std.Build.Module,
     test_step: *std.Build.Step,
+    test_core_step: *std.Build.Step,
     install_benchmarks: bool,
 ) void {
     const unit_tests = b.addTest(.{
@@ -817,6 +884,8 @@ fn addLiterals(
     step.dependOn(&run_unit_tests.step);
     step.dependOn(&run_diff_tests.step);
     test_step.dependOn(&run_diff_tests.step);
+    test_core_step.dependOn(&run_unit_tests.step);
+    test_core_step.dependOn(&run_diff_tests.step);
 
     const bench = b.addExecutable(.{
         .name = "literals_bench",
@@ -842,6 +911,7 @@ fn addLiterals(
 fn addBenchSuite(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
     mod: *std.Build.Module,
     test_step: *std.Build.Step,
     install_benchmarks: bool,
@@ -851,6 +921,7 @@ fn addBenchSuite(
         .root_module = b.createModule(.{
             .root_source_file = b.path("benchmarks/suite/gen.zig"),
             .target = target,
+            .optimize = optimize,
         }),
     });
     test_step.dependOn(&b.addRunArtifact(gen_tests).step);
@@ -870,6 +941,7 @@ fn addBenchSuite(
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("benchmarks/crs/main.zig"),
         .target = target,
+        .optimize = optimize,
         .imports = &.{.{ .name = "regex", .module = mod }},
     }) })).step);
 
