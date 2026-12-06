@@ -105,6 +105,34 @@ test "bt: what this form refuses" {
     try testing.expectError(error.UnsupportedByProgram, bt.Program.compile(gpa, "(a)\\1", .{}));
     try testing.expectError(error.UnsupportedByProgram, bt.Program.compile(gpa, "(?<=a+)b", .{ .bytes = true }));
     try testing.expectError(error.UnsupportedByProgram, bt.Program.compile(gpa, "(?<=\\1)b(a)", .{ .bytes = true }));
+    try testing.expectError(error.UnsupportedByProgram, bt.Program.compile(gpa, "(?:(?<x>a)|(?<x>b))\\k<x>", .{ .bytes = true }));
+}
+
+test "bt: PCRE2 parity for lookbehind branch/length order and bounded empty repeats" {
+    const Case = struct { pattern: []const u8, input: []const u8, want: ?[2]usize };
+    const cases = [_]Case{
+        // Variable-length lookbehind tries longest down to shortest within a branch.
+        .{ .pattern = "(?<=(ba|a))c\\1", .input = "bacba", .want = .{ 2, 5 } },
+        .{ .pattern = "(?<=(a{1,2}))c\\1$", .input = "aacaa", .want = .{ 2, 5 } },
+        // Top-level lookbehind branches are evaluated in source order.
+        .{ .pattern = "(?<=(a)|(ba))c\\1", .input = "baca", .want = .{ 2, 4 } },
+        .{ .pattern = "(?<=(ba)|(a))c\\1", .input = "bacba", .want = .{ 2, 5 } },
+        // Bounded repeat does not exit early on an empty iteration before max.
+        .{ .pattern = "^(?:(?=(a))|\\1){1,2}$", .input = "a", .want = .{ 0, 1 } },
+    };
+    for (cases) |c| {
+        var program = try bt.Program.compile(testing.allocator, c.pattern, .{ .bytes = true });
+        defer program.deinit(testing.allocator);
+        var scratch = try bt.Scratch.init(testing.allocator, &program);
+        defer scratch.deinit(testing.allocator);
+        const got = try program.find(&scratch, c.input);
+        errdefer std.debug.print("{s} on {s}: {any}\n", .{ c.pattern, c.input, got });
+        if (c.want) |w| {
+            try testing.expect(got != null);
+            try testing.expectEqual(w[0], got.?.start);
+            try testing.expectEqual(w[1], got.?.end);
+        } else try testing.expect(got == null);
+    }
 }
 
 test "bt: matching never allocates" {

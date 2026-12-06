@@ -511,7 +511,13 @@ const Builder = struct {
                 const g = node.data.group;
                 if (g.name) |name| if (g.capture_index) |index| {
                     const entry = try self.names.getOrPut(self.allocator, name);
-                    if (!entry.found_existing) entry.value_ptr.* = index;
+                    if (!entry.found_existing) {
+                        entry.value_ptr.* = index;
+                    } else {
+                        // Duplicate named capture group: mark ambiguous so any
+                        // backreference to this name falls back cleanly.
+                        entry.value_ptr.* = 0;
+                    }
                 };
             }
             try pushChildren(self.allocator, &stack, node);
@@ -531,7 +537,11 @@ const Builder = struct {
     }
 
     fn resolve(self: *const Builder, backref: ast.Node.Backreference) !usize {
-        if (backref.name) |name| return self.names.get(name) orelse error.UnsupportedByProgram;
+        if (backref.name) |name| {
+            const index = self.names.get(name) orelse return error.UnsupportedByProgram;
+            if (index == 0) return error.UnsupportedByProgram;
+            return index;
+        }
         if (backref.index == 0) return error.UnsupportedByProgram;
         return backref.index;
     }
@@ -592,22 +602,17 @@ const Builder = struct {
                 };
                 try self.compileRepeat(child, min, max, greedy);
             },
-            .lookahead, .lookbehind => {
-                const a = if (node.node_type == .lookahead) node.data.lookahead else node.data.lookbehind;
-                var flags: u8 = if (a.positive) 0 else flag_negate;
-                var lo: u32 = 0;
-                var hi: u32 = 0;
-                if (node.node_type == .lookbehind) {
-                    flags |= flag_behind;
-                    const len = lengthRange(a.child) orelse return error.UnsupportedByProgram;
-                    if (len.max > max_lookbehind) return error.UnsupportedByProgram;
-                    lo = @intCast(len.min);
-                    hi = @intCast(len.max);
-                }
-                const open = try self.emit(.{ .op = .look, .flags = flags, .b = lo, .c = hi });
+            .lookahead => {
+                const a = node.data.lookahead;
+                const flags: u8 = if (a.positive) 0 else flag_negate;
+                const open = try self.emit(.{ .op = .look, .flags = flags, .b = 0, .c = 0 });
                 try self.compileNode(a.child);
                 _ = try self.emit(.{ .op = .look_end, .a = open });
                 self.insts.items[open].a = self.pc();
+            },
+            .lookbehind => {
+                const a = node.data.lookbehind;
+                try self.compileLookbehind(a.child, a.positive);
             },
             .backref => {
                 const index = try self.resolve(node.data.backref);
@@ -615,6 +620,59 @@ const Builder = struct {
             },
             .class_set, .unicode_property => return error.UnsupportedByProgram,
         }
+    }
+
+    fn compileLookbehindBranch(self: *Builder, branch: *ast.Node, positive: bool) BuildError!void {
+        const len = lengthRange(branch) orelse return error.UnsupportedByProgram;
+        if (len.max > max_lookbehind) return error.UnsupportedByProgram;
+        const flags: u8 = flag_behind | (if (positive) @as(u8, 0) else flag_negate);
+        const open = try self.emit(.{ .op = .look, .flags = flags, .b = @intCast(len.min), .c = @intCast(len.max) });
+        try self.compileNode(branch);
+        _ = try self.emit(.{ .op = .look_end, .a = open });
+        self.insts.items[open].a = self.pc();
+    }
+
+    fn compileLookbehind(self: *Builder, root: *ast.Node, positive: bool) BuildError!void {
+        if (root.node_type != .alternation) {
+            return self.compileLookbehindBranch(root, positive);
+        }
+        // Top-level branches of a lookbehind are evaluated in source order
+        // (PCRE2): each branch has its own length range. Positive lookbehind
+        // is atomic over its branches; negative lookbehind requires none of
+        // the branches to match.
+        var branches: std.ArrayList(*ast.Node) = .empty;
+        defer branches.deinit(self.allocator);
+        var node = root;
+        while (node.node_type == .alternation) {
+            try branches.append(self.allocator, node.data.alternation.right);
+            node = node.data.alternation.left;
+        }
+        try branches.append(self.allocator, node);
+        std.mem.reverse(*ast.Node, branches.items);
+
+        if (!positive) {
+            for (branches.items) |branch| {
+                try self.compileLookbehindBranch(branch, false);
+            }
+            return;
+        }
+
+        const atomic_open = try self.emit(.{ .op = .atomic });
+        var exits: std.ArrayList(u32) = .empty;
+        defer exits.deinit(self.allocator);
+        for (branches.items, 0..) |branch, k| {
+            if (k + 1 < branches.items.len) {
+                const split = try self.emit(.{ .op = .split });
+                self.insts.items[split].a = self.pc();
+                try self.compileLookbehindBranch(branch, true);
+                try exits.append(self.allocator, try self.emit(.{ .op = .jmp }));
+                self.insts.items[split].b = self.pc();
+            } else {
+                try self.compileLookbehindBranch(branch, true);
+            }
+        }
+        for (exits.items) |j| self.insts.items[j].a = self.pc();
+        _ = try self.emit(.{ .op = .atomic_end, .a = atomic_open });
     }
 
     fn compileAlternation(self: *Builder, root: *ast.Node) BuildError!void {
@@ -1050,9 +1108,10 @@ pub const Scratch = struct {
                 },
                 .cloop => blk: {
                     const c = self.counters[i.a];
-                    // An iteration that matched empty ends the loop once the
-                    // minimum is met (PCRE): it could only repeat forever.
-                    if (c.count >= i.b and c.start == pos) {
+                    // An iteration that matched empty ends an unbounded loop once
+                    // the minimum is met (PCRE): it could only repeat forever.
+                    // Bounded repeats (`i.c != unbounded`) always run up to `i.c`.
+                    if (i.c == unbounded and c.count >= i.b and c.start == pos) {
                         pc = i.d;
                     } else if (c.count < i.b) {
                         pc += 1;
@@ -1085,8 +1144,9 @@ pub const Scratch = struct {
                     try self.push(&sp, .{ .kind = .look, .a = pc, .b = pos, .c = 0 });
                     if (i.flags & flag_behind != 0) {
                         if (i.b > pos) break :blk false;
-                        try self.push(&sp, .{ .kind = .behind, .a = pc, .b = i.b, .c = pos });
-                        pos -= i.b;
+                        const start_len: u32 = @intCast(@min(@as(usize, i.c), pos));
+                        try self.push(&sp, .{ .kind = .behind, .a = pc, .b = start_len, .c = pos });
+                        pos -= start_len;
                     }
                     pc += 1;
                     break :blk true;
@@ -1166,10 +1226,10 @@ pub const Scratch = struct {
                         }
                     },
                     .behind => {
-                        // Try the body from one byte further back.
+                        // Try the body from one byte closer (longest down to shortest).
                         const open = p.inst(f.a);
-                        const len = f.b + 1;
-                        if (len <= open.c and len <= f.c) {
+                        if (f.b > open.b) {
+                            const len = f.b - 1;
                             self.frames[sp].b = len;
                             sp += 1;
                             pos = @intCast(f.c - len);
