@@ -83,6 +83,10 @@ pub const ErrorContext = struct {
     position: usize,
     pattern: []const u8,
     message: []const u8,
+    /// Optional inline formatted detail (used by ErrorHelper when formatting dynamic
+    /// arguments without heap allocation or dangling stack pointers).
+    detail_buf: [128]u8 = undefined,
+    detail_len: usize = 0,
     hint: ?[]const u8 = null,
     recovery_suggestion: ?[]const u8 = null,
 
@@ -93,6 +97,10 @@ pub const ErrorContext = struct {
             .pattern = pattern,
             .message = message,
         };
+    }
+
+    pub fn messageSlice(self: *const ErrorContext) []const u8 {
+        return if (self.detail_len > 0) self.detail_buf[0..self.detail_len] else self.message;
     }
 
     pub fn withHint(self: ErrorContext, hint: []const u8) ErrorContext {
@@ -109,16 +117,11 @@ pub const ErrorContext = struct {
 
     pub fn format(
         self: ErrorContext,
-        comptime fmt: []const u8,
-        options: std.fmt.FormatOptions,
-        writer: anytype,
-    ) !void {
-        _ = fmt;
-        _ = options;
-
+        writer: *std.Io.Writer,
+    ) std.Io.Writer.Error!void {
         try writer.print("\n❌ Regex Error: {s}\n", .{@errorName(self.error_type)});
         try writer.print("Position: {d}\n", .{self.position});
-        try writer.print("Message: {s}\n\n", .{self.message});
+        try writer.print("Message: {s}\n\n", .{self.messageSlice()});
 
         // Show pattern with error marker
         try writer.print("Pattern: {s}\n", .{self.pattern});
@@ -167,14 +170,16 @@ pub const ErrorHelper = struct {
 
     /// Create error context for invalid escape sequence
     pub fn invalidEscape(position: usize, pattern: []const u8, char: u8) ErrorContext {
-        var buf: [128]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "Invalid escape sequence '\\{c}'", .{char}) catch "Invalid escape sequence";
-        return ErrorContext.init(
+        var ctx = ErrorContext.init(
             RegexError.InvalidEscapeSequence,
             position,
             pattern,
-            msg,
+            "Invalid escape sequence",
         ).withHint("Valid escapes: \\d \\w \\s \\n \\t \\r or use \\\\ for literal backslash");
+        if (std.fmt.bufPrint(&ctx.detail_buf, "Invalid escape sequence '\\{c}'", .{char})) |written| {
+            ctx.detail_len = written.len;
+        } else |_| {}
+        return ctx;
     }
 
     /// Create error context for invalid quantifier
@@ -189,26 +194,30 @@ pub const ErrorHelper = struct {
 
     /// Create error context for invalid character range
     pub fn invalidCharRange(position: usize, pattern: []const u8, start: u8, end: u8) ErrorContext {
-        var buf: [128]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "Invalid character range '{c}-{c}'", .{ start, end }) catch "Invalid character range";
-        return ErrorContext.init(
+        var ctx = ErrorContext.init(
             RegexError.InvalidCharacterRange,
             position,
             pattern,
-            msg,
+            "Invalid character range",
         ).withHint("Range end must be greater than or equal to range start");
+        if (std.fmt.bufPrint(&ctx.detail_buf, "Invalid character range '{c}-{c}'", .{ start, end })) |written| {
+            ctx.detail_len = written.len;
+        } else |_| {}
+        return ctx;
     }
 
     /// Create error context for too many captures
     pub fn tooManyCaptures(position: usize, pattern: []const u8, max: usize) ErrorContext {
-        var buf: [128]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, "Too many capture groups (maximum: {d})", .{max}) catch "Too many capture groups";
-        return ErrorContext.init(
+        var ctx = ErrorContext.init(
             RegexError.TooManyCaptures,
             position,
             pattern,
-            msg,
+            "Too many capture groups",
         ).withRecoverySuggestion("Use non-capturing groups (?:...) where captures aren't needed");
+        if (std.fmt.bufPrint(&ctx.detail_buf, "Too many capture groups (maximum: {d})", .{max})) |written| {
+            ctx.detail_len = written.len;
+        } else |_| {}
+        return ctx;
     }
 
     /// Create error context for pattern too complex
@@ -231,9 +240,10 @@ test "error context formatting" {
     ).withHint("Add closing bracket").withRecoverySuggestion("Use \\[ to match literal bracket");
 
     var buf: [1024]u8 = undefined;
-    const result = try std.fmt.bufPrint(&buf, "{any}", .{ctx});
+    const result = try std.fmt.bufPrint(&buf, "{f}", .{ctx});
     try std.testing.expect(result.len > 0);
     try std.testing.expect(std.mem.indexOf(u8, result, "UnmatchedBracket") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result, "Unmatched bracket") != null);
 }
 
 test "error helper functions" {
@@ -243,4 +253,12 @@ test "error helper functions" {
     try std.testing.expectEqual(@as(usize, 3), ctx.position);
     try std.testing.expect(ctx.hint != null);
     try std.testing.expect(ctx.recovery_suggestion != null);
+
+    // Dynamic helpers must not return dangling stack pointers.
+    const esc = ErrorHelper.invalidEscape(1, "\\q", 'q');
+    try std.testing.expectEqualStrings("Invalid escape sequence '\\q'", esc.messageSlice());
+    const rng = ErrorHelper.invalidCharRange(1, "[z-a]", 'z', 'a');
+    try std.testing.expectEqualStrings("Invalid character range 'z-a'", rng.messageSlice());
+    const cap = ErrorHelper.tooManyCaptures(0, "(a)", 99);
+    try std.testing.expectEqualStrings("Too many capture groups (maximum: 99)", cap.messageSlice());
 }
