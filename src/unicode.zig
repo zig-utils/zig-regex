@@ -6,6 +6,7 @@ pub const Codepoint = u21;
 /// Get the length in bytes of a UTF-8 encoded character from its first byte
 pub fn utf8ByteSequenceLength(first_byte: u8) u3 {
     if (first_byte < 0b10000000) return 1;
+    if (first_byte < 0b11000000) return 1; // Invalid continuation byte, treat as single byte
     if (first_byte < 0b11100000) return 2;
     if (first_byte < 0b11110000) return 3;
     if (first_byte < 0b11111000) return 4;
@@ -18,12 +19,13 @@ pub fn decodeUtf8(bytes: []const u8) !struct { codepoint: Codepoint, len: u3 } {
     if (bytes.len == 0) return error.InvalidUtf8;
 
     const first = bytes[0];
-    const len = utf8ByteSequenceLength(first);
+    if (first < 0x80) return .{ .codepoint = first, .len = 1 };
+    if (first < 0xC2 or first > 0xF4) return error.InvalidUtf8;
 
+    const len: u3 = if (first < 0xE0) 2 else if (first < 0xF0) 3 else 4;
     if (bytes.len < len) return error.InvalidUtf8;
 
     const codepoint: Codepoint = switch (len) {
-        1 => first,
         2 => blk: {
             if ((bytes[1] & 0b11000000) != 0b10000000) return error.InvalidUtf8;
             const cp = (@as(Codepoint, first & 0b00011111) << 6) | (bytes[1] & 0b00111111);
@@ -57,7 +59,7 @@ pub fn decodeUtf8(bytes: []const u8) !struct { codepoint: Codepoint, len: u3 } {
             if (cp > 0x10FFFF) return error.InvalidUtf8;
             break :blk cp;
         },
-        else => return error.InvalidUtf8,
+        else => unreachable,
     };
 
     return .{ .codepoint = codepoint, .len = len };
@@ -65,6 +67,7 @@ pub fn decodeUtf8(bytes: []const u8) !struct { codepoint: Codepoint, len: u3 } {
 
 /// Encode a codepoint to UTF-8 bytes
 pub fn encodeUtf8(codepoint: Codepoint, buffer: []u8) !u3 {
+    if (codepoint >= 0xD800 and codepoint <= 0xDFFF) return error.InvalidCodepoint;
     if (codepoint <= 0x7F) {
         if (buffer.len < 1) return error.BufferTooSmall;
         buffer[0] = @intCast(codepoint);
@@ -187,7 +190,7 @@ pub fn isAlphanumeric(cp: Codepoint) bool {
 pub fn isWhitespace(cp: Codepoint) bool {
     const cat = getGeneralCategory(cp);
     return cat == .Zs or cat == .Zl or cat == .Zp or
-        cp == '\t' or cp == '\n' or cp == '\r' or cp == 0x0B or cp == 0x0C;
+        cp == '\t' or cp == '\n' or cp == '\r' or cp == 0x0B or cp == 0x0C or cp == 0x85;
 }
 
 test "UTF-8 decoding" {
@@ -337,11 +340,11 @@ pub const UnicodeProperty = enum {
             .{ "Mc", .Mc },                             .{ "Enclosing_Mark", .Enclosing_Mark },
             .{ "Me", .Me },                             .{ "Number", .Number },
             .{ "N", .N },                               .{ "Decimal_Number", .Decimal_Number },
-            .{ "Nd", .Nd },                             .{ "digit", .Decimal_Number },
+            .{ "Nd", .Nd },
             .{ "Letter_Number", .Letter_Number },       .{ "Nl", .Nl },
             .{ "Other_Number", .Other_Number },         .{ "No", .No },
             .{ "Punctuation", .Punctuation },           .{ "P", .P },
-            .{ "punct", .Punctuation },                 .{ "Connector_Punctuation", .Connector_Punctuation },
+            .{ "Connector_Punctuation", .Connector_Punctuation },
             .{ "Pc", .Pc },                             .{ "Dash_Punctuation", .Dash_Punctuation },
             .{ "Pd", .Pd },                             .{ "Open_Punctuation", .Open_Punctuation },
             .{ "Ps", .Ps },                             .{ "Close_Punctuation", .Close_Punctuation },
@@ -359,7 +362,7 @@ pub const UnicodeProperty = enum {
             .{ "Zl", .Zl },                             .{ "Paragraph_Separator", .Paragraph_Separator },
             .{ "Zp", .Zp },                             .{ "Other", .Other },
             .{ "C", .C },                               .{ "Control", .Control },
-            .{ "Cc", .Cc },                             .{ "cntrl", .Cc },
+            .{ "Cc", .Cc },
             .{ "Format", .Format },                     .{ "Cf", .Cf },
             .{ "Surrogate", .Surrogate },               .{ "Cs", .Cs },
             .{ "Private_Use", .Private_Use },           .{ "Co", .Co },
@@ -453,18 +456,33 @@ pub const PropSpec = union(enum) {
 /// null for the lone form.
 pub fn resolveProperty(lhs: ?[]const u8, name: []const u8, strict_aliases: bool) ?PropSpec {
     if (lhs) |l| {
-        if (eqi(l, "gc") or eqi(l, "General_Category"))
-            return if (unicodePropertyFromString(name)) |p| .{ .gc = p } else null;
-        if (eqi(l, "sc") or eqi(l, "Script"))
-            return if (scriptIdFromString(name)) |id| .{ .script = id } else null;
-        if (eqi(l, "scx") or eqi(l, "Script_Extensions"))
-            return if (scriptIdFromString(name)) |id| .{ .script_extensions = id } else null;
+        if (eqi(l, "gc") or eqi(l, "General_Category")) {
+            if (unicodePropertyFromString(name)) |p| return .{ .gc = p };
+            if (!strict_aliases) {
+                if (unicodePropertyFromStringLoose(name)) |p| return .{ .gc = p };
+            }
+            return null;
+        }
+        if (eqi(l, "sc") or eqi(l, "Script")) {
+            if (scriptIdFromString(name)) |id| return .{ .script = id };
+            if (!strict_aliases) {
+                if (scriptIdFromStringLoose(name)) |id| return .{ .script = id };
+            }
+            return null;
+        }
+        if (eqi(l, "scx") or eqi(l, "Script_Extensions")) {
+            if (scriptIdFromString(name)) |id| return .{ .script_extensions = id };
+            if (!strict_aliases) {
+                if (scriptIdFromStringLoose(name)) |id| return .{ .script_extensions = id };
+            }
+            return null;
+        }
         if (!strict_aliases) {
-            if (looseEquals(l, "General_Category"))
+            if (looseEquals(l, "gc") or looseEquals(l, "General_Category"))
                 return if (unicodePropertyFromStringLoose(name)) |p| .{ .gc = p } else null;
-            if (looseEquals(l, "Script"))
+            if (looseEquals(l, "sc") or looseEquals(l, "Script"))
                 return if (scriptIdFromStringLoose(name)) |id| .{ .script = id } else null;
-            if (looseEquals(l, "Script_Extensions"))
+            if (looseEquals(l, "scx") or looseEquals(l, "Script_Extensions"))
                 return if (scriptIdFromStringLoose(name)) |id| .{ .script_extensions = id } else null;
         }
         return null;
@@ -516,6 +534,10 @@ fn unicodePropertyFromString(name: []const u8) ?UnicodeProperty {
 
 fn unicodePropertyFromStringLoose(name: []const u8) ?UnicodeProperty {
     if (unicodePropertyFromString(name)) |p| return p;
+    // Non-strict POSIX shorthand aliases (disallowed in strict ECMAScript /u).
+    if (looseEquals(name, "digit")) return .Decimal_Number;
+    if (looseEquals(name, "punct")) return .Punctuation;
+    if (looseEquals(name, "cntrl")) return .Cc;
     const info = @typeInfo(UnicodeProperty).@"enum";
     if (@hasField(@TypeOf(info), "field_names")) {
         inline for (info.field_names) |field_name| {
@@ -1261,4 +1283,47 @@ test "unicode: zero codepoint handling" {
     // NULL is a control character
     try std.testing.expectEqual(GeneralCategory.Cc, getGeneralCategory(0));
     try std.testing.expect(matchesProperty(0, .Control));
+}
+
+test "unicode: decodeUtf8 rejects continuation and 0xF5..0xFF bytes, encodeUtf8 rejects surrogates" {
+    // Continuation bytes must not decode as 2-byte codepoints.
+    try std.testing.expectEqual(@as(u3, 1), utf8ByteSequenceLength(0x80));
+    try std.testing.expectEqual(@as(u3, 1), utf8ByteSequenceLength(0x83));
+    try std.testing.expectEqual(@as(u3, 1), utf8ByteSequenceLength(0xBF));
+    try std.testing.expectError(error.InvalidUtf8, decodeUtf8(&.{ 0x83, 0xA9 }));
+    try std.testing.expectError(error.InvalidUtf8, decodeUtf8(&.{ 0x80, 0x80 }));
+    try std.testing.expectError(error.InvalidUtf8, decodeUtf8(&.{ 0xBF, 0xBF }));
+
+    // High invalid lead bytes 0xF5..0xFF must not decode as Latin-1.
+    for (0xF5..0x100) |b| {
+        const buf = [_]u8{ @intCast(b), 0x80, 0x80, 0x80 };
+        try std.testing.expectError(error.InvalidUtf8, decodeUtf8(&buf));
+    }
+
+    // Surrogates must be rejected by encodeUtf8.
+    var out: [4]u8 = undefined;
+    try std.testing.expectError(error.InvalidCodepoint, encodeUtf8(0xD800, &out));
+    try std.testing.expectError(error.InvalidCodepoint, encodeUtf8(0xDFFF, &out));
+
+    // NEL (U+0085) is Unicode White_Space.
+    try std.testing.expect(isWhitespace(0x0085));
+}
+
+test "unicode: resolveProperty loose canonical LHS and strict POSIX rejection" {
+    // Canonical LHS + loose RHS works when strict_aliases == false.
+    try std.testing.expect(resolveProperty("gc", "letter", false) != null);
+    try std.testing.expect(resolveProperty("General_Category", "letter", false) != null);
+    try std.testing.expect(resolveProperty("Script", "latin", false) != null);
+    try std.testing.expect(resolveProperty("GC", "Lu", false) != null);
+    try std.testing.expect(resolveProperty("SC", "Latin", false) != null);
+    try std.testing.expect(resolveProperty("SCX", "Latin", false) != null);
+
+    // Strict mode rejects loose values and non-Unicode POSIX aliases.
+    try std.testing.expect(resolveProperty("gc", "letter", true) == null);
+    try std.testing.expect(resolveProperty(null, "digit", true) == null);
+    try std.testing.expect(resolveProperty(null, "punct", true) == null);
+    try std.testing.expect(resolveProperty(null, "cntrl", true) == null);
+    try std.testing.expect(resolveProperty(null, "digit", false) != null);
+    try std.testing.expect(resolveProperty(null, "punct", false) != null);
+    try std.testing.expect(resolveProperty(null, "cntrl", false) != null);
 }
