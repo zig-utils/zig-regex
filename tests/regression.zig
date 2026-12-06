@@ -2447,3 +2447,54 @@ test "regression: backtracker PCRE2 atomic loops, backref continuations, lookbeh
         try std.testing.expect(try re.isMatch("a"));
     }
 }
+
+test "regression: \\Z matches end of text or before final newline, unlike \\z" {
+    const allocator = std.testing.allocator;
+    const bt = @import("regex").bt;
+    const program_mod = @import("regex").program;
+
+    // Regex Thompson / bounded-literal path
+    {
+        var re_Z = try Regex.compile(allocator, "abc\\Z");
+        defer re_Z.deinit();
+        try std.testing.expect(try re_Z.isMatch("abc"));
+        try std.testing.expect(try re_Z.isMatch("abc\n"));
+        try std.testing.expect(!try re_Z.isMatch("abc\n\n"));
+        try std.testing.expect(!try re_Z.isMatch("abc\nx"));
+
+        var re_z = try Regex.compile(allocator, "abc\\z");
+        defer re_z.deinit();
+        try std.testing.expect(try re_z.isMatch("abc"));
+        try std.testing.expect(!try re_z.isMatch("abc\n"));
+    }
+    // Regex non-bounded-literal NFA path
+    {
+        var re_Z = try Regex.compile(allocator, "[a-z]+\\Z");
+        defer re_Z.deinit();
+        try std.testing.expect(try re_Z.isMatch("abc"));
+        try std.testing.expect(try re_Z.isMatch("abc\n"));
+        try std.testing.expect(!try re_Z.isMatch("abc\n\n"));
+    }
+    // Backtracking engine path
+    {
+        var re_Z = try Regex.compile(allocator, "(a)\\1\\Z");
+        defer re_Z.deinit();
+        try std.testing.expect(try re_Z.isMatch("aa"));
+        try std.testing.expect(try re_Z.isMatch("aa\n"));
+        try std.testing.expect(!try re_Z.isMatch("aa\n\n"));
+    }
+    // bt.Program path
+    {
+        var prog = try bt.Program.compile(allocator, "abc\\Z", .{ .bytes = true });
+        defer prog.deinit(allocator);
+        var scratch = try bt.Scratch.init(allocator, &prog);
+        defer scratch.deinit(allocator);
+        try std.testing.expect((try prog.find(&scratch, "abc")) != null);
+        try std.testing.expect((try prog.find(&scratch, "abc\n")) != null);
+        try std.testing.expect((try prog.find(&scratch, "abc\n\n")) == null);
+    }
+    // program.Program cleanly declines \Z (1-byte lookahead DFA cannot check pos+1==len)
+    {
+        try std.testing.expectError(error.UnsupportedByProgram, program_mod.Program.compile(allocator, "abc\\Z", .{ .bytes = true }));
+    }
+}

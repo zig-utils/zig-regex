@@ -568,6 +568,7 @@ pub const Regex = struct {
             .end_line => pos == input.len or (self.flags.multiline and common.lineTerminatorAt(input, pos, self.flags)),
             .start_text => pos == 0,
             .end_text => pos == input.len,
+            .end_text_before_newline => pos == input.len or (pos + 1 == input.len and input[pos] == '\n'),
             .word_boundary => isWordBoundaryAt(input, pos),
             .non_word_boundary => !isWordBoundaryAt(input, pos),
         };

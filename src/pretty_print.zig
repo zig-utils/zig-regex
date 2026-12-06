@@ -52,6 +52,7 @@ pub const PrettyPrinter = struct {
                     .end_line => "$ (end of line)",
                     .start_text => "\\A (start of text)",
                     .end_text => "\\z (end of text)",
+                    .end_text_before_newline => "\\Z (end of text or before final newline)",
                     .word_boundary => "\\b (word boundary)",
                     .non_word_boundary => "\\B (non-word boundary)",
                 };
@@ -166,6 +167,7 @@ pub const PrettyPrinter = struct {
                     .end_line => "$",
                     .start_text => "\\A",
                     .end_text => "\\z",
+                    .end_text_before_newline => "\\Z",
                     .word_boundary => "\\b",
                     .non_word_boundary => "\\B",
                 };
@@ -289,6 +291,7 @@ pub const PrettyPrinter = struct {
                     .end_line => "$",
                     .start_text => "\\\\A",
                     .end_text => "\\\\z",
+                    .end_text_before_newline => "\\\\Z",
                     .word_boundary => "\\\\b",
                     .non_word_boundary => "\\\\B",
                 };
@@ -387,6 +390,7 @@ pub const PrettyPrinter = struct {
                     .end_line => "$",
                     .start_text => "\\A",
                     .end_text => "\\z",
+                    .end_text_before_newline => "\\Z",
                     .word_boundary => "\\b",
                     .non_word_boundary => "\\B",
                 };

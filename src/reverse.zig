@@ -26,12 +26,13 @@ const NFA = compiler.NFA;
 const Transition = compiler.Transition;
 const StateId = compiler.StateId;
 
-fn swapAnchor(a: ast.AnchorType) ast.AnchorType {
+fn swapAnchor(a: ast.AnchorType) !ast.AnchorType {
     return switch (a) {
         .start_line => .end_line,
         .end_line => .start_line,
         .start_text => .end_text,
         .end_text => .start_text,
+        .end_text_before_newline => error.NotImplemented,
         .word_boundary => .word_boundary,
         .non_word_boundary => .non_word_boundary,
     };
@@ -45,7 +46,7 @@ fn reverseTransition(allocator: std.mem.Allocator, t: Transition, from: StateId)
         .epsilon => Transition.epsilon(from),
         .char => Transition.char(t.data.char, from),
         .any => Transition.any(from),
-        .anchor => Transition.anchor(swapAnchor(t.data.anchor), from),
+        .anchor => Transition.anchor(try swapAnchor(t.data.anchor), from),
         .literal_assertion => error.NotImplemented,
         .char_class => try Transition.charClass(allocator, t.data.char_class, from),
     };

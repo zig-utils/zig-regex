@@ -153,6 +153,7 @@ pub const LazyDfa = struct {
             for (st.transitions.items) |t| {
                 if (t.transition_type == .literal_assertion) return error.NotImplemented;
                 if (t.transition_type == .anchor) {
+                    if (t.data.anchor == .end_text_before_newline) return error.NotImplemented;
                     anchored = true;
                     if (t.data.anchor == .start_line or t.data.anchor == .end_line) line_anchor = true;
                 }

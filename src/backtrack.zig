@@ -1917,7 +1917,7 @@ pub const BacktrackEngine = struct {
         // Walks the tail of a sequence, which is as long as the pattern (#23).
         var current = node;
         while (true) switch (current.node_type) {
-            .anchor => return current.data.anchor == .end_line or current.data.anchor == .end_text,
+            .anchor => return current.data.anchor == .end_line or current.data.anchor == .end_text or current.data.anchor == .end_text_before_newline,
             .group => current = current.data.group.child,
             .concat => {
                 if (!self.canMatchEmpty(current.data.concat.left)) return false;
@@ -2899,6 +2899,7 @@ pub const BacktrackEngine = struct {
             .end_line => pos == self.input.len or (self.flags.multiline and common.lineTerminatorAt(self.input, pos, self.flags)),
             .start_text => pos == 0,
             .end_text => pos == self.input.len,
+            .end_text_before_newline => pos == self.input.len or (pos + 1 == self.input.len and self.input[pos] == '\n'),
             .word_boundary => self.isWordBoundary(pos),
             .non_word_boundary => !self.isWordBoundary(pos),
         };

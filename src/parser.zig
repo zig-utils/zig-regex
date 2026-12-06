@@ -1251,9 +1251,13 @@ pub const Parser = struct {
                 try self.advance();
                 return ast.Node.createAnchor(self.allocator, .start_text, span);
             },
-            .escape_z, .escape_Z => {
+            .escape_z => {
                 try self.advance();
                 return ast.Node.createAnchor(self.allocator, .end_text, span);
+            },
+            .escape_Z => {
+                try self.advance();
+                return ast.Node.createAnchor(self.allocator, .end_text_before_newline, span);
             },
             .escape_char => {
                 try self.advance();

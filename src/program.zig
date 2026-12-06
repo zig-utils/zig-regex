@@ -128,6 +128,7 @@ pub const Assertion = enum(u8) {
     end_text = 3,
     word_boundary = 4,
     non_word_boundary = 5,
+    end_text_before_newline = 6,
 
     fn fromAnchor(anchor: ast.AnchorType) Assertion {
         return switch (anchor) {
@@ -135,6 +136,7 @@ pub const Assertion = enum(u8) {
             .end_line => .end_line,
             .start_text => .start_text,
             .end_text => .end_text,
+            .end_text_before_newline => .end_text_before_newline,
             .word_boundary => .word_boundary,
             .non_word_boundary => .non_word_boundary,
         };
@@ -148,6 +150,7 @@ pub const Assertion = enum(u8) {
             .end_line => .start_line,
             .start_text => .end_text,
             .end_text => .start_text,
+            .end_text_before_newline => .end_text_before_newline,
             .word_boundary, .non_word_boundary => self,
         };
     }
@@ -620,6 +623,7 @@ pub const Program = struct {
         return switch (assertion) {
             .start_text => pos == 0,
             .end_text => pos == input.len,
+            .end_text_before_newline => pos == input.len or (pos + 1 == input.len and input[pos] == '\n'),
             .start_line => pos == 0 or (multiline and input[pos - 1] == '\n'),
             .end_line => pos == input.len or (multiline and input[pos] == '\n'),
             .word_boundary, .non_word_boundary => blk: {
@@ -948,7 +952,7 @@ fn assertionFlags(assertion: Assertion, multiline: bool) u32 {
     return switch (assertion) {
         .start_text => pf_assert_start,
         .start_line => pf_assert_start | if (multiline) pf_assert_line_start else 0,
-        .end_text => pf_assert_end,
+        .end_text, .end_text_before_newline => pf_assert_end,
         .end_line => pf_assert_end | if (multiline) pf_assert_line_end else 0,
         .word_boundary, .non_word_boundary => pf_assert_word,
     };
@@ -1021,6 +1025,7 @@ fn build(allocator: std.mem.Allocator, re: *const Regex, options: BuildOptions) 
             switch (t.transition_type) {
                 .epsilon => try edges.append(allocator, .{ to, edge_epsilon }),
                 .anchor => {
+                    if (t.data.anchor == .end_text_before_newline) return error.UnsupportedByProgram;
                     const assertion = Assertion.fromAnchor(t.data.anchor);
                     flags |= assertionFlags(assertion, re.flags.multiline);
                     try edges.append(allocator, .{ to, edge_assert | (@as(u32, @backingInt(assertion)) << 8) });

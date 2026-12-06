@@ -415,7 +415,7 @@ fn validate(input: []const u8) LoadError![]const u8 {
             .save => if (i.flags != 0 or i.a >= slot_count) return error.InvalidProgram,
             .backref => if (i.flags & ~flag_fold != 0 or @as(u64, i.a) * 3 + 2 >= slot_count) return error.InvalidProgram,
             .close => if (i.flags != 0 or @as(u64, i.a) * 3 + 2 >= slot_count) return error.InvalidProgram,
-            .assert => if (i.flags & ~flag_multiline != 0 or i.a > @backingInt(program.Assertion.non_word_boundary)) return error.InvalidProgram,
+            .assert => if (i.flags & ~flag_multiline != 0 or i.a > @backingInt(program.Assertion.end_text_before_newline)) return error.InvalidProgram,
             .cinit, .cstart => if (i.flags != 0 or i.a >= counter_count) return error.InvalidProgram,
             .cloop => if (i.flags & ~flag_lazy != 0 or i.a >= counter_count or i.d >= n or i.b == unbounded or (i.c != unbounded and i.b > i.c)) return error.InvalidProgram,
             .cnext => if (i.flags != 0 or i.a >= counter_count or i.b >= n) return error.InvalidProgram,
@@ -564,6 +564,7 @@ const Builder = struct {
                     .end_line => .end_line,
                     .start_text => .start_text,
                     .end_text => .end_text,
+                    .end_text_before_newline => .end_text_before_newline,
                     .word_boundary => .word_boundary,
                     .non_word_boundary => .non_word_boundary,
                 };
@@ -1248,6 +1249,7 @@ fn assertionAt(assertion: program.Assertion, multiline: bool, input: []const u8,
     return switch (assertion) {
         .start_text => pos == 0,
         .end_text => pos == input.len,
+        .end_text_before_newline => pos == input.len or (pos + 1 == input.len and input[pos] == '\n'),
         .start_line => pos == 0 or (multiline and input[pos - 1] == '\n'),
         .end_line => pos == input.len or (multiline and input[pos] == '\n'),
         .word_boundary, .non_word_boundary => blk: {
