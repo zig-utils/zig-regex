@@ -35,6 +35,7 @@ const std = @import("std");
 const compiler = @import("compiler.zig");
 const common = @import("common.zig");
 const ast = @import("ast.zig");
+const simd = @import("literals/simd.zig");
 
 pub const Error = error{ DfaOverflow, OutOfMemory };
 
@@ -243,7 +244,9 @@ const KeyLookupAdapter = struct {
 ///   kind == 1: not accelerable
 ///   kind == 2: SIMD exit-byte scan (1..3 exit bytes in `bytes[0..n]`)
 ///   kind == 3: general 256-byte self-loop table at `accel_sets[table_idx]`
-///   kind == 4: all 256 bytes self-loop without accepting
+///   kind == 4: all 256 bytes self-loop
+///   kind == 5: SIMD contiguous byte range self-loop (`bytes[0] = lo, bytes[1] = span`)
+///   kind == 6: SIMD exact Shufti self-loop at `accel_shufti[table_idx]`
 const Accel = struct {
     kind: u8 = 0,
     n: u8 = 0,
@@ -276,23 +279,26 @@ pub const LazyDfa = struct {
     class_count: usize,
     eof_sym: usize,
     lt_lead_sym: usize,
-    stride: usize, // columns per DFA state row
+    stride: usize, // power-of-2 columns per DFA state row
+    stride_shift: u5,
 
     start_closure: []u64, // epsilon closure of the NFA start state (the re-seed set)
     accept_ids: std.ArrayList(usize),
 
     // Flat tables indexed by DFA state for cache-friendly stepping:
-    //   trans[state * stride + sym] -> UNCOMPUTED / DEAD / (next_row | ACCEPT_BIT)
-    //   acc[state * stride + sym]   -> accepting at this position (allocated ONLY when `anchored`)
-    //   acc_state[state]            -> stored set accepts (sym-independent)
-    //   accel[state]                -> compact 8B acceleration descriptor
-    //   accel_sets                  -> sparse [256]bool tables for kind==3 states only
-    //   key_arena / key_spans       -> flat arena holding all state keys (0 per-state allocs)
+    //   trans[(state << stride_shift) + sym] -> UNCOMPUTED / DEAD / (next_row | ACCEPT_BIT)
+    //   acc[(state << stride_shift) + sym]   -> accepting at this position (allocated ONLY when `anchored`)
+    //   acc_state[state]                     -> stored set accepts (sym-independent)
+    //   accel[state]                         -> compact 8B acceleration descriptor
+    //   accel_sets                           -> sparse [256]bool tables for kind==3 states only
+    //   accel_shufti                         -> exact SIMD Shufti matchers for kind==6 states
+    //   key_arena / key_spans                -> flat arena holding all state keys (0 per-state allocs)
     trans: std.ArrayList(i32),
     acc: std.ArrayList(bool),
     acc_state: std.ArrayList(bool),
     accel: std.ArrayList(Accel),
     accel_sets: std.ArrayList([256]bool),
+    accel_shufti: std.ArrayList(simd.Shufti),
     key_arena: std.ArrayList(u8),
     key_spans: std.ArrayList(KeySpan),
     map: std.HashMapUnmanaged(KeySpan, i32, KeyMapContext, std.hash_map.default_max_load_percentage),
@@ -404,7 +410,9 @@ pub const LazyDfa = struct {
 
         const eof_sym = class_count;
         const lt_lead_sym = class_count + 1;
-        const stride = if (ecma_lines) class_count + 2 else if (anchored) class_count + 1 else class_count;
+        const raw_stride = if (ecma_lines) class_count + 2 else if (anchored) class_count + 1 else class_count;
+        const stride_shift: u5 = @intCast(std.math.log2_int_ceil(usize, @max(raw_stride, 1)));
+        const stride: usize = @as(usize, 1) << stride_shift;
 
         const start_closure = try allocator.alloc(u64, word_count);
         errdefer allocator.free(start_closure);
@@ -432,6 +440,7 @@ pub const LazyDfa = struct {
             .eof_sym = eof_sym,
             .lt_lead_sym = lt_lead_sym,
             .stride = stride,
+            .stride_shift = stride_shift,
             .start_closure = start_closure,
             .accept_ids = accept_ids,
             .trans = .empty,
@@ -439,6 +448,7 @@ pub const LazyDfa = struct {
             .acc_state = .empty,
             .accel = .empty,
             .accel_sets = .empty,
+            .accel_shufti = .empty,
             .key_arena = .empty,
             .key_spans = .empty,
             .map = .empty,
@@ -481,6 +491,7 @@ pub const LazyDfa = struct {
         self.acc_state.clearRetainingCapacity();
         self.accel.clearRetainingCapacity();
         self.accel_sets.clearRetainingCapacity();
+        self.accel_shufti.clearRetainingCapacity();
         self.key_arena.clearRetainingCapacity();
         self.key_spans.clearRetainingCapacity();
         self.map.clearRetainingCapacity();
@@ -502,6 +513,7 @@ pub const LazyDfa = struct {
         self.acc_state.deinit(self.allocator);
         self.accel.deinit(self.allocator);
         self.accel_sets.deinit(self.allocator);
+        self.accel_shufti.deinit(self.allocator);
         self.key_arena.deinit(self.allocator);
         self.key_spans.deinit(self.allocator);
         self.map.deinit(self.allocator);
@@ -778,10 +790,10 @@ pub const LazyDfa = struct {
         // Store premultiplied target row offset + anchor-free accept bit.
         var stored: i32 = DEAD;
         if (result != DEAD) {
-            stored = @intCast(@as(usize, @intCast(result)) * self.stride);
+            stored = @intCast(@as(usize, @intCast(result)) << self.stride_shift);
             if (self.acc_state.items[@intCast(result)]) stored |= ACCEPT_BIT;
         }
-        const cell = @as(usize, @intCast(dfa_index)) * self.stride + sym;
+        const cell = (@as(usize, @intCast(dfa_index)) << self.stride_shift) + sym;
         self.trans.items[cell] = stored;
         if (self.anchored) self.acc.items[cell] = accept_val;
         return stored;
@@ -815,7 +827,7 @@ pub const LazyDfa = struct {
             self.overflow = true;
             return Error.DfaOverflow;
         }
-        const accepts = try self.closureOrdered(ids, 0, null);
+        const accepts = if (self.anchored) false else try self.closureOrdered(ids, 0, null);
         try self.trans.ensureUnusedCapacity(self.allocator, self.stride);
         if (self.anchored) try self.acc.ensureUnusedCapacity(self.allocator, self.stride);
         try self.acc_state.ensureUnusedCapacity(self.allocator, 1);
@@ -918,10 +930,10 @@ pub const LazyDfa = struct {
 
         var stored: i32 = DEAD;
         if (result != DEAD) {
-            stored = @intCast(@as(usize, @intCast(result)) * self.stride);
+            stored = @intCast(@as(usize, @intCast(result)) << self.stride_shift);
             if (self.acc_state.items[@intCast(result)]) stored |= ACCEPT_BIT;
         }
-        const cell = @as(usize, @intCast(dfa_index)) * self.stride + sym;
+        const cell = (@as(usize, @intCast(dfa_index)) << self.stride_shift) + sym;
         self.trans.items[cell] = stored;
         if (self.anchored) self.acc.items[cell] = accept_val;
         return stored;
@@ -983,7 +995,8 @@ pub const LazyDfa = struct {
     pub fn longestMatchFrom(self: *LazyDfa, input: []const u8, start: usize) Error!Scan {
         self.maybeResetBeforeScan();
         const start_id = try self.getStart(self.startFlags(input, start));
-        var row: usize = @as(usize, @intCast(start_id)) * self.stride;
+        const shift = self.stride_shift;
+        var row: usize = @as(usize, @intCast(start_id)) << shift;
         var last: ?usize = null;
         var p = start;
 
@@ -995,15 +1008,31 @@ pub const LazyDfa = struct {
                 const t = trans[row + bc[input[p]]];
                 if (t < 0) {
                     if (t == UNCOMPUTED) {
-                        _ = try self.computeStep(@intCast(row / self.stride), bc[input[p]]);
+                        _ = try self.computeStep(@intCast(row >> shift), bc[input[p]]);
                         trans = self.trans.items;
                         continue;
                     }
                     break; // DEAD
                 }
-                row = @intCast(t & STATE_MASK);
+                const next_row: usize = @intCast(t & STATE_MASK);
                 p += 1;
                 if (t >= ACCEPT_BIT) last = p;
+                if (next_row == row) {
+                    const s_id = row >> shift;
+                    if (self.accel.items[s_id].kind == 0) {
+                        try self.prepAccel(s_id);
+                        trans = self.trans.items;
+                    }
+                    const a = self.accel.items[s_id];
+                    if (a.kind >= 2) {
+                        const q = self.skipSelfLoop(a, input, p);
+                        if (q > p) {
+                            p = q;
+                            if (t >= ACCEPT_BIT) last = p;
+                        }
+                    }
+                }
+                row = next_row;
             }
             return .{ .end = last, .stop = p };
         }
@@ -1015,41 +1044,64 @@ pub const LazyDfa = struct {
             const cell = row + sym;
             var t = trans[cell];
             if (t == UNCOMPUTED) {
-                t = try self.computeStep(@intCast(row / self.stride), sym);
+                t = try self.computeStep(@intCast(row >> shift), sym);
                 trans = self.trans.items;
                 acc = self.acc.items;
             }
             if (acc[cell]) last = p;
             if (sym == self.eof_sym) break;
             if (t == DEAD) break;
-            row = @intCast(t & STATE_MASK);
+            const next_row: usize = @intCast(t & STATE_MASK);
             p += 1;
+            if (next_row == row) {
+                const s_id = row >> shift;
+                if (self.accel.items[s_id].kind == 0) {
+                    try self.prepAccel(s_id);
+                    trans = self.trans.items;
+                    acc = self.acc.items;
+                }
+                const a = self.accel.items[s_id];
+                if (a.kind >= 2) {
+                    p = self.skipSelfLoop(a, input, p);
+                }
+            }
+            row = next_row;
         }
         return .{ .end = last, .stop = p };
     }
 
     /// Analyze state `s`'s self-looping byte classes (only `class_count` transitions
-    /// needed!) and build a compact SIMD exit-byte or table accelerator.
+    /// needed!) and build a compact SIMD exit-byte, range, Shufti, or table accelerator.
     fn prepAccel(self: *LazyDfa, s: usize) Error!void {
-        const s_row: i32 = @intCast(s * self.stride);
+        const s_row: i32 = @intCast(s << self.stride_shift);
         var cls_self: [256]bool = @splat(false);
         for (0..self.class_count) |sym| {
-            const cell = s * self.stride + sym;
+            const cell = (s << self.stride_shift) + sym;
             if (self.trans.items[cell] == UNCOMPUTED) _ = try self.computeStep(@intCast(s), sym);
             const t = self.trans.items[cell];
+            // In anchor-free mode, `anyMatch` returns before reaching self-loop
+            // accel when `t >= ACCEPT_BIT`, while `longestMatchFrom` benefits
+            // hugely from accelerating accepting self-loops (`\w+`, `[0-9]+`, `.*`).
             cls_self[sym] = if (self.anchored)
                 (t >= 0 and (t & STATE_MASK) == s_row and !self.acc.items[cell])
             else
-                (t >= 0 and t < ACCEPT_BIT and (t & STATE_MASK) == s_row);
+                (t >= 0 and (t & STATE_MASK) == s_row);
         }
 
         var set: [256]bool = undefined;
         var exit_bytes: [3]u8 = .{ 0, 0, 0 };
         var exit_count: usize = 0;
+        var self_count: usize = 0;
+        var first_self: u8 = 0;
+        var last_self: u8 = 0;
         for (0..256) |b| {
             const is_self = cls_self[self.byte_class[b]] and !(self.ecma_lines and b == 0xE2);
             set[b] = is_self;
-            if (!is_self) {
+            if (is_self) {
+                if (self_count == 0) first_self = @intCast(b);
+                last_self = @intCast(b);
+                self_count += 1;
+            } else {
                 if (exit_count < 3) exit_bytes[exit_count] = @intCast(b);
                 exit_count += 1;
             }
@@ -1059,7 +1111,23 @@ pub const LazyDfa = struct {
             self.accel.items[s] = .{ .kind = 4 };
         } else if (exit_count <= 3) {
             self.accel.items[s] = .{ .kind = 2, .n = @intCast(exit_count), .bytes = exit_bytes };
-        } else if (256 - exit_count >= 32 and self.accel_sets.items.len < std.math.maxInt(u16)) {
+        } else if (self_count >= 2 and @as(usize, last_self) - @as(usize, first_self) + 1 == self_count) {
+            self.accel.items[s] = .{ .kind = 5, .bytes = .{ first_self, last_self - first_self, 0 } };
+        } else if (simd.has_shuffle and self_count >= 4 and self.accel_shufti.items.len < std.math.maxInt(u16)) {
+            if (simd.Shufti.build(&set)) |sh| {
+                const idx: u16 = @intCast(self.accel_shufti.items.len);
+                try self.accel_shufti.append(self.allocator, sh);
+                self.accel.items[s] = .{ .kind = 6, .table_idx = idx };
+                return;
+            }
+            if (self_count >= 32 and self.accel_sets.items.len < std.math.maxInt(u16)) {
+                const idx: u16 = @intCast(self.accel_sets.items.len);
+                try self.accel_sets.append(self.allocator, set);
+                self.accel.items[s] = .{ .kind = 3, .table_idx = idx };
+            } else {
+                self.accel.items[s] = .{ .kind = 1 };
+            }
+        } else if (self_count >= 32 and self.accel_sets.items.len < std.math.maxInt(u16)) {
             const idx: u16 = @intCast(self.accel_sets.items.len);
             try self.accel_sets.append(self.allocator, set);
             self.accel.items[s] = .{ .kind = 3, .table_idx = idx };
@@ -1078,6 +1146,21 @@ pub const LazyDfa = struct {
                 break :blk q;
             },
             4 => slice.len,
+            5 => blk: {
+                const V = @Vector(16, u8);
+                const lo = accel.bytes[0];
+                const span = accel.bytes[1];
+                const vlo: V = @splat(lo);
+                const vspan: V = @splat(span);
+                var q = p;
+                while (q + 16 <= slice.len) : (q += 16) {
+                    const miss = (@as(V, slice[q..][0..16].*) -% vlo) > vspan;
+                    if (@reduce(.Or, miss)) break :blk q + @ctz(@as(u16, @bitCast(miss)));
+                }
+                while (q < slice.len and (slice[q] -% lo) <= span) : (q += 1) {}
+                break :blk q;
+            },
+            6 => self.accel_shufti.items[accel.table_idx].skipWhile(slice, p, slice.len),
             else => p,
         };
     }
@@ -1088,7 +1171,8 @@ pub const LazyDfa = struct {
         std.debug.assert(self.unanchored);
         self.maybeResetBeforeScan();
         const start_id = try self.getStart(self.startFlags(input, 0));
-        var row: usize = @as(usize, @intCast(start_id)) * self.stride;
+        const shift = self.stride_shift;
+        var row: usize = @as(usize, @intCast(start_id)) << shift;
         var p: usize = 0;
 
         if (!self.anchored) {
@@ -1099,7 +1183,7 @@ pub const LazyDfa = struct {
                 const t = trans[row + bc[input[p]]];
                 if (t < 0) {
                     if (t == UNCOMPUTED) {
-                        _ = try self.computeStep(@intCast(row / self.stride), bc[input[p]]);
+                        _ = try self.computeStep(@intCast(row >> shift), bc[input[p]]);
                         trans = self.trans.items;
                         continue;
                     }
@@ -1109,7 +1193,7 @@ pub const LazyDfa = struct {
                 p += 1;
                 if (t >= ACCEPT_BIT) return true;
                 if (next_row == row) {
-                    const s_id = row / self.stride;
+                    const s_id = row >> shift;
                     if (self.accel.items[s_id].kind == 0) {
                         try self.prepAccel(s_id);
                         trans = self.trans.items;
@@ -1131,7 +1215,7 @@ pub const LazyDfa = struct {
             const cell = row + sym;
             var t = trans[cell];
             if (t == UNCOMPUTED) {
-                t = try self.computeStep(@intCast(row / self.stride), sym);
+                t = try self.computeStep(@intCast(row >> shift), sym);
                 trans = self.trans.items;
                 acc = self.acc.items;
             }
@@ -1140,7 +1224,7 @@ pub const LazyDfa = struct {
             const next_row: usize = @intCast(t & STATE_MASK);
             p += 1;
             if (next_row == row) {
-                const s_id = row / self.stride;
+                const s_id = row >> shift;
                 if (self.accel.items[s_id].kind == 0) {
                     try self.prepAccel(s_id);
                     trans = self.trans.items;
@@ -1178,6 +1262,7 @@ pub const LazyDfa = struct {
         start_accepts: bool,
     ) Error!bool {
         if (start_accepts) return true;
+        const shift = self.stride_shift;
         var trans = self.trans.items;
         const bc = &self.byte_class;
         const line = input[0..le];
@@ -1186,7 +1271,7 @@ pub const LazyDfa = struct {
         while (p < le) {
             const t = trans[row + bc[line[p]]];
             if (t == UNCOMPUTED) {
-                _ = try self.computeStep(@intCast(row / self.stride), bc[line[p]]);
+                _ = try self.computeStep(@intCast(row >> shift), bc[line[p]]);
                 trans = self.trans.items;
                 continue;
             }
@@ -1195,7 +1280,7 @@ pub const LazyDfa = struct {
             p += 1;
             if (t >= ACCEPT_BIT) return true;
             if (next_row == row) {
-                const s_id = row / self.stride;
+                const s_id = row >> shift;
                 if (self.accel.items[s_id].kind == 0) {
                     try self.prepAccel(s_id);
                     trans = self.trans.items;
@@ -1223,7 +1308,7 @@ pub const LazyDfa = struct {
             else => return e,
         };
         var start_s: usize = @intCast(start_i);
-        var start_row = start_s * self.stride;
+        var start_row = start_s << self.stride_shift;
         var start_accepts = self.acc_state.items[start_s];
         var ls: usize = 0;
         while (true) {
@@ -1238,7 +1323,7 @@ pub const LazyDfa = struct {
                             else => return e2,
                         };
                         start_s = @intCast(start_i);
-                        start_row = start_s * self.stride;
+                        start_row = start_s << self.stride_shift;
                         start_accepts = self.acc_state.items[start_s];
                         break :blk self.lineMatchesUnanchored(input, ls, le, start_row, start_accepts) catch |e2| switch (e2) {
                             error.DfaOverflow => return @as(?usize, ls),
@@ -1265,6 +1350,7 @@ pub const LazyDfa = struct {
         le: usize,
         start_row: usize,
     ) Error!bool {
+        const shift = self.stride_shift;
         var trans = self.trans.items;
         var acc = self.acc.items;
         const line = input[0..le];
@@ -1275,7 +1361,7 @@ pub const LazyDfa = struct {
             const cell = row + sym;
             var t = trans[cell];
             if (t == UNCOMPUTED) {
-                t = try self.computeStep(@intCast(row / self.stride), sym);
+                t = try self.computeStep(@intCast(row >> shift), sym);
                 trans = self.trans.items;
                 acc = self.acc.items;
             }
@@ -1284,7 +1370,7 @@ pub const LazyDfa = struct {
             const next_row: usize = @intCast(t & STATE_MASK);
             p += 1;
             if (next_row == row) {
-                const s_id = row / self.stride;
+                const s_id = row >> shift;
                 if (self.accel.items[s_id].kind == 0) {
                     try self.prepAccel(s_id);
                     trans = self.trans.items;
@@ -1312,7 +1398,7 @@ pub const LazyDfa = struct {
             error.DfaOverflow => return @as(?usize, 0),
             else => return e,
         };
-        var start_row: usize = @as(usize, @intCast(start_s)) * self.stride;
+        var start_row: usize = @as(usize, @intCast(start_s)) << self.stride_shift;
         var ls: usize = 0;
         while (true) {
             const le = std.mem.indexOfScalarPos(u8, input, ls, '\n') orelse input.len;
@@ -1325,7 +1411,7 @@ pub const LazyDfa = struct {
                             error.DfaOverflow => return @as(?usize, ls),
                             else => return e2,
                         };
-                        start_row = @as(usize, @intCast(start_s)) * self.stride;
+                        start_row = @as(usize, @intCast(start_s)) << self.stride_shift;
                         break :blk self.lineMatchesAnchored(input, ls, le, start_row) catch |e2| switch (e2) {
                             error.DfaOverflow => return @as(?usize, ls),
                             else => return e2,
@@ -1415,5 +1501,33 @@ test "LazyDfa byte equivalence classes, SIMD accel, and cache reset" {
             const scan = try d.longestMatchFrom("a", 0);
             try std.testing.expectEqual(@as(?usize, 1), scan.end);
         }
+    }
+
+    // Accepting self-loop SIMD acceleration in longestMatchFrom (range kind==5 and Shufti kind==6).
+    {
+        var p = try parser.Parser.init(allocator, "[0-9]+");
+        var tree = try p.parse();
+        defer tree.deinit();
+        var comp = compiler.Compiler.initWithFlags(allocator, .{ .bytes = true });
+        defer comp.deinit();
+        const nfa = try comp.compile(&tree);
+        var d = try LazyDfa.init(allocator, nfa, .{ .bytes = true });
+        defer d.deinit();
+        const scan = try d.longestMatchFrom("012345678901234567890123456789!end", 0);
+        try std.testing.expectEqual(@as(?usize, 30), scan.end);
+        try std.testing.expectEqual(@as(u8, 5), d.accel.items[1].kind);
+    }
+    {
+        var p = try parser.Parser.init(allocator, "[a-zA-Z0-9_]+");
+        var tree = try p.parse();
+        defer tree.deinit();
+        var comp = compiler.Compiler.initWithFlags(allocator, .{ .bytes = true });
+        defer comp.deinit();
+        const nfa = try comp.compile(&tree);
+        var d = try LazyDfa.init(allocator, nfa, .{ .bytes = true });
+        defer d.deinit();
+        const scan = try d.longestMatchFrom("abcDEF_0123456789_xyz_987654321!end", 0);
+        try std.testing.expectEqual(@as(?usize, 31), scan.end);
+        if (simd.has_shuffle) try std.testing.expectEqual(@as(u8, 6), d.accel.items[1].kind);
     }
 }
