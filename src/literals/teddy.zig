@@ -365,7 +365,7 @@ pub const Teddy = struct {
             lo_s[k] = self.lo[k];
             hi_s[k] = self.hi[k];
         }
-        while (p + m <= hay.len) : (p += 1) {
+        while (p <= hay.len and hay.len - p >= m) : (p += 1) {
             var buckets: u8 = 0xff;
             inline for (0..m) |k| {
                 const c = hay[p + k];

@@ -181,6 +181,7 @@ pub const Sbbf = struct {
 /// uniformly over `blocks` blocks.
 pub fn theoreticalFpr(n: u64, blocks: usize) f64 {
     const lambda = @as(f64, @floatFromInt(n)) / @as(f64, @floatFromInt(blocks));
+    if (lambda > 500) return 1.0;
     // Sum the Poisson mixture until the tail is negligible.
     var p = @exp(-lambda);
     var total: f64 = 0;
@@ -240,7 +241,7 @@ pub const Prober = struct {
             return out[0..n];
         }
         // Positions too close to the end for a whole batch.
-        while (pos + q <= hay.len and n < out.len) : (pos += s) {
+        while (pos <= hay.len and hay.len - pos >= q and n < out.len) : (pos += s) {
             out[n] = pos;
             n += @intFromBool(f.contains(gramAt(hay[pos..])));
         }

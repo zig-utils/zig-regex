@@ -178,10 +178,10 @@ pub const AhoCorasick = struct {
         if (n == 0 or n > max_states) return error.Corrupt;
         if (h.num_classes == 0 or h.num_classes > 256) return error.Corrupt;
         if (h.stride_shift > 8) return error.Corrupt;
-        if (h.match_min == 0 or h.match_min > n) return error.Corrupt;
-        if (h.num_patterns == 0) return error.Corrupt;
+        if (h.match_min == 0 or h.match_min >= n) return error.Corrupt;
+        if (h.num_patterns == 0 or h.num_outputs == 0) return error.Corrupt;
         const dense = h.flags & flag_dense != 0;
-        if (!dense and (h.num_rows == 0 or h.num_rows > n)) return error.Corrupt;
+        if (!dense and (h.num_rows == 0 or h.num_rows > n or @as(u64, h.num_rows) * h.num_classes > std.math.maxInt(u32))) return error.Corrupt;
         if (dense) {
             const stride = @as(u64, 1) << @intCast(h.stride_shift);
             if (stride < h.num_classes) return error.Corrupt;
@@ -232,24 +232,40 @@ pub const AhoCorasick = struct {
         }
         if (self.dense) {
             const shift = self.stride_shift;
+            const stride: usize = @as(usize, 1) << shift;
             for (self.trans) |t| {
                 if (t & ((@as(u32, 1) << shift) - 1) != 0 or (t >> shift) >= n) return error.Corrupt;
+            }
+            for (0..n) |src| {
+                const max_dst_depth = self.info[src].depth +| 1;
+                const row = self.trans[src * stride ..][0..self.num_classes];
+                for (row) |t| {
+                    if (self.info[t >> shift].depth > max_dst_depth) return error.Corrupt;
+                }
             }
         } else {
             for (self.trans) |t| if (t >= n) return error.Corrupt;
             for (self.edge_target) |t| if (t >= n) return error.Corrupt;
             if (self.sparse[0].row != 0) return error.Corrupt;
             for (self.sparse, 0..) |s, i| {
-                if (s.row != no_state and (s.row % self.num_classes != 0 or s.row >= self.trans.len)) return error.Corrupt;
+                const max_dst_depth = self.info[i].depth +| 1;
+                if (s.row != no_state) {
+                    if (s.row % self.num_classes != 0 or @as(u64, s.row) + self.num_classes > self.trans.len) return error.Corrupt;
+                    for (self.trans[s.row..][0..self.num_classes]) |t| {
+                        if (self.info[t].depth > max_dst_depth) return error.Corrupt;
+                    }
+                }
                 if (@as(u64, s.edge_start) + s.edge_len > self.edge_class.len) return error.Corrupt;
                 if (s.fail >= n) return error.Corrupt;
                 // A failure link points strictly shallower (root to itself),
                 // so the failure walk always ends at the root.
                 if (i != 0 and self.info[s.fail].depth >= self.info[i].depth) return error.Corrupt;
                 const cls = self.edge_class[s.edge_start..][0..s.edge_len];
+                const tgts = self.edge_target[s.edge_start..][0..s.edge_len];
                 for (cls, 0..) |c, k| {
                     if (c >= self.num_classes) return error.Corrupt;
                     if (k > 0 and cls[k - 1] >= c) return error.Corrupt;
+                    if (self.info[tgts[k]].depth > max_dst_depth) return error.Corrupt;
                 }
             }
         }
