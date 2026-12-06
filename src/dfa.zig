@@ -1,31 +1,27 @@
-//! Lazy DFA for fast search, now with empty-width assertion support.
+//! Lazy DFA for fast search, with byte equivalence classes, SIMD exit-byte
+//! state acceleration, and empty-width assertion support.
 //!
 //! The Thompson NFA simulation (`vm.matchAt`) pays per-byte thread bookkeeping;
 //! this builds an equivalent DFA on demand — each DFA state is a set of NFA
-//! states, and each byte is a single cached table lookup. It powers `count`,
-//! `isMatch`, and the match-locating half of `find`/`findAll` for all-greedy,
-//! capture-free-equivalent patterns where longest-match equals the engine's
-//! semantics.
+//! states, and each byte is a single cached table lookup through a minimal byte
+//! equivalence class table. It powers `count`, `isMatch`, and the match-locating
+//! half of `find`/`findAll` for all-greedy, capture-free-equivalent patterns
+//! where longest-match equals the engine's semantics.
 //!
 //! Assertions (`^` `$` `\A` `\z` `\b` `\B`, including multiline) are handled the
 //! RE2 way: a DFA state carries, in addition to its NFA-state set, the
 //! "look-behind" context that was true on entry — whether we're at the start of
 //! text, whether the previous byte was a newline, and whether it was a word
 //! byte. Each step evaluates the empty-width assertions that hold at the current
-//! boundary from (those stored flags, the byte about to be read), follows the
-//! enabled anchor transitions, then consumes the byte. A virtual end-of-input
-//! symbol (`EOF`, column 256) lets `$`/`\z`/`\b` fire at end of input. Because
-//! the boundary assertions are a pure function of (stored flags, current byte),
-//! every transition stays keyed on (state, byte) and remains cacheable.
+//! boundary from (those stored flags, the byte class about to be read), follows
+//! the enabled anchor transitions, then consumes the byte. A virtual end-of-input
+//! symbol (`eof_sym`) lets `$`/`\z`/`\b` fire at end of input.
 //!
 //! ECMAScript's multiline `^`/`$` also treat CR, U+2028 and U+2029 as line
 //! terminators. U+2028/U+2029 are three WTF-8 bytes (`E2 80 A8/A9`), so a
-//! second virtual symbol (`LT_LEAD`, column 257) stands for an `E2` that starts
-//! one — giving `$` its look-ahead — and two transient look-behind bits carry
-//! the triple through its last byte, where `^` becomes true.
-//!
-//! Match boundaries are identical to `vm.matchAt`: from a start position it
-//! returns the end of the longest match, tracking the last accepting position.
+//! second virtual symbol (`lt_lead_sym`) stands for an `E2` that starts one —
+//! giving `$` its look-ahead — and two transient look-behind bits carry the
+//! triple through its last byte, where `^` becomes true.
 //!
 //! ECMAScript is leftmost-first, not leftmost-longest (`/ab|abcd/` matches
 //! "ab" in "abcd"), so a match-end DFA for an `ecmascript` pattern runs in
@@ -33,9 +29,7 @@
 //! the priority-ordered list of NFA states its threads resume at, each step
 //! recomputes that list's closure depth-first in transition order -- with the
 //! VM's empty-iteration rule -- and the closure stops at the first accepting
-//! state, dropping every lower-priority thread. The search DFA behind
-//! `anyMatch` only asks whether a match exists, which does not depend on
-//! priority, so it keeps the unordered sets.
+//! state, dropping every lower-priority thread.
 
 const std = @import("std");
 const compiler = @import("compiler.zig");
@@ -48,28 +42,20 @@ const UNCOMPUTED: i32 = -2;
 const DEAD: i32 = -1;
 
 // Transition encoding for the branch-reduced hot loop. A computed transition is
-// non-negative: bits 0..29 hold the target state id, bit 30 is set when the
-// target is an (anchor-free) accepting state. So the common case — a normal,
-// non-accepting transition — is a single `0 <= t < ACCEPT_BIT` test that skips
-// the dead / uncomputed / accept handling entirely.
+// non-negative: bits 0..29 hold the premultiplied target row offset
+// (`target_state_id * stride`, bounded by `MAX_STATES * 258 < 2^23`), and
+// bit 30 is set when the target is an (anchor-free) accepting state.
 const ACCEPT_BIT: i32 = 1 << 30;
 const STATE_MASK: i32 = ACCEPT_BIT - 1;
 
-/// Transition/accept tables are this wide: 256 byte values, a virtual
-/// end-of-input symbol at index 256, and at 257 a virtual symbol for an `E2`
-/// byte that starts U+2028 or U+2029 (read only when `ecma_lines` is set).
-const EOF: usize = 256;
-const LT_LEAD: usize = 257;
-const ALPHA: usize = 258;
-
-/// Cap on materialized DFA states; beyond this we bail to the NFA. Pathological
-/// patterns (huge bounded repeats, many alternations) can blow up the subset
-/// construction, so this keeps memory and build time bounded. Assertion context
-/// can multiply states by the look-behind combinations (8, and at most 32 with
-/// ECMAScript line anchors, where the two transient bits occur only inside a
-/// U+2028/U+2029 triple), so the cap is a little higher than the assertion-free
-/// engine needed.
+/// Cap on materialized DFA states; beyond this we reset (up to `MAX_RESETS`
+/// times at scan boundaries) or bail to the NFA.
 const MAX_STATES: usize = 16384;
+const MAX_RESETS: u8 = 2;
+
+/// Maximum supported key length (NFA-set bytes + 1 flag byte) for the
+/// stack-composed lookup key. Larger NFAs bail to the slower engine.
+const MAX_KEY: usize = 2056;
 
 // Look-behind flag bits stored per DFA state (the context on entry).
 const FLAG_START: u8 = 1; // position 0 of the text
@@ -80,48 +66,244 @@ const FLAG_PREV_NL: u8 = 4; // previous character was a line terminator
 const FLAG_LT2: u8 = 8;
 const FLAG_LT1: u8 = 16;
 
+const ByteMask = [4]u64;
+
+const WORD_MASK: ByteMask = blk: {
+    var m: ByteMask = .{ 0, 0, 0, 0 };
+    var b: usize = 0;
+    while (b < 256) : (b += 1) {
+        const c: u8 = @intCast(b);
+        if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_') {
+            m[b >> 6] |= @as(u64, 1) << @intCast(b & 63);
+        }
+    }
+    break :blk m;
+};
+
+inline fn maskSet(m: *ByteMask, b: u8) void {
+    m[b >> 6] |= @as(u64, 1) << @intCast(b & 63);
+}
+
+inline fn maskSetRange(m: *ByteMask, lo: u8, hi: u8) void {
+    var w: usize = lo >> 6;
+    const end_w: usize = hi >> 6;
+    while (w <= end_w) : (w += 1) {
+        const first: u6 = if (w == (lo >> 6)) @intCast(lo & 63) else 0;
+        const last: u6 = if (w == end_w) @intCast(hi & 63) else 63;
+        const width: u7 = @as(u7, last) - @as(u7, first) + 1;
+        const bits: u64 = if (width == 64) std.math.maxInt(u64) else ((@as(u64, 1) << @intCast(width)) - 1) << first;
+        m[w] |= bits;
+    }
+}
+
+fn refineSingleByte(classes: *[256]ByteMask, byte_class: *[256]u8, count: *usize, b: u8) void {
+    const c = byte_class[b];
+    const word = b >> 6;
+    const bit = @as(u64, 1) << @intCast(b & 63);
+    var m = classes[c];
+    m[word] &= ~bit;
+    if ((m[0] | m[1] | m[2] | m[3]) == 0) return;
+    classes[c] = m;
+    const new_c: u8 = @intCast(count.*);
+    count.* += 1;
+    classes[new_c] = .{ 0, 0, 0, 0 };
+    classes[new_c][word] = bit;
+    byte_class[b] = new_c;
+}
+
+fn refineMask(classes: *[256]ByteMask, byte_class: *[256]u8, count: *usize, mask: ByteMask) void {
+    const n = count.*;
+    var c: usize = 0;
+    while (c < n) : (c += 1) {
+        const cur = classes[c];
+        const inside = ByteMask{
+            cur[0] & mask[0],
+            cur[1] & mask[1],
+            cur[2] & mask[2],
+            cur[3] & mask[3],
+        };
+        if ((inside[0] | inside[1] | inside[2] | inside[3]) == 0) continue;
+        const outside = ByteMask{
+            cur[0] & ~mask[0],
+            cur[1] & ~mask[1],
+            cur[2] & ~mask[2],
+            cur[3] & ~mask[3],
+        };
+        if ((outside[0] | outside[1] | outside[2] | outside[3]) == 0) continue;
+        classes[c] = outside;
+        const new_c: u8 = @intCast(count.*);
+        count.* += 1;
+        classes[new_c] = inside;
+        for (inside, 0..) |word, wi| {
+            var w = word;
+            const base = wi * 64;
+            while (w != 0) {
+                const bit = @ctz(w);
+                w &= w - 1;
+                byte_class[base + bit] = new_c;
+            }
+        }
+    }
+}
+
+/// Find the earliest position >= `start` in `slice` whose byte equals one of
+/// `needles[0..n]` (`n` in `1..=3`), or `slice.len` if none is present.
+inline fn scanExitBytes(slice: []const u8, start: usize, n: u8, needles: [3]u8) usize {
+    if (n == 1) {
+        return std.mem.indexOfScalarPos(u8, slice, start, needles[0]) orelse slice.len;
+    }
+    var p = start;
+    const Vec = @Vector(16, u8);
+    const v0: Vec = @splat(needles[0]);
+    const v1: Vec = @splat(needles[1]);
+    if (n == 2) {
+        while (p + 64 <= slice.len) : (p += 64) {
+            const c0: Vec = slice[p..][0..16].*;
+            const c1: Vec = slice[p + 16 ..][0..16].*;
+            const c2: Vec = slice[p + 32 ..][0..16].*;
+            const c3: Vec = slice[p + 48 ..][0..16].*;
+            const h0 = (c0 == v0) | (c0 == v1);
+            const h1 = (c1 == v0) | (c1 == v1);
+            const h2 = (c2 == v0) | (c2 == v1);
+            const h3 = (c3 == v0) | (c3 == v1);
+            if (@reduce(.Or, h0 | h1 | h2 | h3)) {
+                if (@reduce(.Or, h0)) return p + @ctz(@as(u16, @bitCast(h0)));
+                if (@reduce(.Or, h1)) return p + 16 + @ctz(@as(u16, @bitCast(h1)));
+                if (@reduce(.Or, h2)) return p + 32 + @ctz(@as(u16, @bitCast(h2)));
+                return p + 48 + @ctz(@as(u16, @bitCast(h3)));
+            }
+        }
+        while (p + 16 <= slice.len) : (p += 16) {
+            const chunk: Vec = slice[p..][0..16].*;
+            const hit = (chunk == v0) | (chunk == v1);
+            if (@reduce(.Or, hit)) return p + @ctz(@as(u16, @bitCast(hit)));
+        }
+        while (p < slice.len) : (p += 1) {
+            const c = slice[p];
+            if (c == needles[0] or c == needles[1]) return p;
+        }
+        return slice.len;
+    } else {
+        const v2: Vec = @splat(needles[2]);
+        while (p + 64 <= slice.len) : (p += 64) {
+            const c0: Vec = slice[p..][0..16].*;
+            const c1: Vec = slice[p + 16 ..][0..16].*;
+            const c2: Vec = slice[p + 32 ..][0..16].*;
+            const c3: Vec = slice[p + 48 ..][0..16].*;
+            const h0 = (c0 == v0) | (c0 == v1) | (c0 == v2);
+            const h1 = (c1 == v0) | (c1 == v1) | (c1 == v2);
+            const h2 = (c2 == v0) | (c2 == v1) | (c2 == v2);
+            const h3 = (c3 == v0) | (c3 == v1) | (c3 == v2);
+            if (@reduce(.Or, h0 | h1 | h2 | h3)) {
+                if (@reduce(.Or, h0)) return p + @ctz(@as(u16, @bitCast(h0)));
+                if (@reduce(.Or, h1)) return p + 16 + @ctz(@as(u16, @bitCast(h1)));
+                if (@reduce(.Or, h2)) return p + 32 + @ctz(@as(u16, @bitCast(h2)));
+                return p + 48 + @ctz(@as(u16, @bitCast(h3)));
+            }
+        }
+        while (p + 16 <= slice.len) : (p += 16) {
+            const chunk: Vec = slice[p..][0..16].*;
+            const hit = (chunk == v0) | (chunk == v1) | (chunk == v2);
+            if (@reduce(.Or, hit)) return p + @ctz(@as(u16, @bitCast(hit)));
+        }
+        while (p < slice.len) : (p += 1) {
+            const c = slice[p];
+            if (c == needles[0] or c == needles[1] or c == needles[2]) return p;
+        }
+        return slice.len;
+    }
+}
+
+const KeySpan = struct { off: u32, len: u32 };
+
+const KeyMapContext = struct {
+    arena: *const std.ArrayList(u8),
+
+    pub fn hash(ctx: KeyMapContext, span: KeySpan) u64 {
+        return std.hash.Wyhash.hash(0, ctx.arena.items[span.off .. span.off + span.len]);
+    }
+    pub fn eql(ctx: KeyMapContext, a: KeySpan, b: KeySpan) bool {
+        return std.mem.eql(u8, ctx.arena.items[a.off .. a.off + a.len], ctx.arena.items[b.off .. b.off + b.len]);
+    }
+};
+
+const KeyLookupAdapter = struct {
+    arena: *const std.ArrayList(u8),
+
+    pub fn hash(_: KeyLookupAdapter, key: []const u8) u64 {
+        return std.hash.Wyhash.hash(0, key);
+    }
+    pub fn eql(ctx: KeyLookupAdapter, key: []const u8, span: KeySpan) bool {
+        return std.mem.eql(u8, key, ctx.arena.items[span.off .. span.off + span.len]);
+    }
+};
+
+/// Compact per-state acceleration descriptor (8 bytes per DFA state):
+///   kind == 0: unknown (not yet checked)
+///   kind == 1: not accelerable
+///   kind == 2: SIMD exit-byte scan (1..3 exit bytes in `bytes[0..n]`)
+///   kind == 3: general 256-byte self-loop table at `accel_sets[table_idx]`
+///   kind == 4: all 256 bytes self-loop without accepting
+const Accel = struct {
+    kind: u8 = 0,
+    n: u8 = 0,
+    bytes: [3]u8 = .{ 0, 0, 0 },
+    table_idx: u16 = 0,
+};
+
 pub const LazyDfa = struct {
     allocator: std.mem.Allocator,
     nfa: *compiler.NFA,
     flags: common.CompileFlags,
     num_states: usize,
-    word_count: usize, // bytes per NFA-state-set bitset
-    key_len: usize, // word_count + 1 flag byte
+    word_count: usize, // u64 words per NFA-state-set bitset
+    key_len: usize, // word_count * 8 + 1 flag byte
     anchored: bool, // NFA contains an anchor transition (else look-behind flags are inert)
+    has_start_anchor: bool,
+    has_word_anchor: bool,
+    has_multiline_anchor: bool,
     // ECMAScript multiline `^`/`$`: CR, U+2028 and U+2029 end lines as '\n' does.
     ecma_lines: bool,
     unanchored: bool, // search mode: every step re-seeds the start (implicit `.*` prefix)
     // Leftmost-first match ends (ECMAScript): states are ordered NFA-state
     // lists keyed as [flags][u32 ids...], not bitsets.
     ordered: bool,
-    start_closure: []u8, // epsilon closure of the NFA start state (the re-seed set)
+
+    // Byte equivalence classes: bytes indistinguishable to the NFA and its anchors
+    // share a single column, shrinking transition rows by 10-40x.
+    byte_class: [256]u8,
+    class_rep: [256]u8,
+    class_count: usize,
+    eof_sym: usize,
+    lt_lead_sym: usize,
+    stride: usize, // columns per DFA state row
+
+    start_closure: []u64, // epsilon closure of the NFA start state (the re-seed set)
+    accept_ids: std.ArrayList(usize),
 
     // Flat tables indexed by DFA state for cache-friendly stepping:
-    //   trans[state * ALPHA + sym]  -> UNCOMPUTED / DEAD / next state
-    //   acc[state * ALPHA + sym]    -> accepting at this position (with this sym)?
-    //   acc_state[state]            -> stored set accepts (sym-independent; valid
-    //                                  only for anchor-free patterns, where the
-    //                                  hot loop reads it instead of the wide acc)
-    //   keys[state]                 -> owned (NFA set | flag byte) bitset / map key
+    //   trans[state * stride + sym] -> UNCOMPUTED / DEAD / (next_row | ACCEPT_BIT)
+    //   acc[state * stride + sym]   -> accepting at this position (allocated ONLY when `anchored`)
+    //   acc_state[state]            -> stored set accepts (sym-independent)
+    //   accel[state]                -> compact 8B acceleration descriptor
+    //   accel_sets                  -> sparse [256]bool tables for kind==3 states only
+    //   key_arena / key_spans       -> flat arena holding all state keys (0 per-state allocs)
     trans: std.ArrayList(i32),
     acc: std.ArrayList(bool),
     acc_state: std.ArrayList(bool),
-    // State acceleration: a state that loops to itself on a large non-accepting
-    // byte set (a `\w+`/`\s+` run) skips that run with one tight membership loop.
-    // Built lazily — only once a state is observed self-looping mid-scan — so
-    // non-self-loop states (e.g. `\w{5}`'s) pay nothing. kind[s]: 0 unknown,
-    // 1 not-accelerable, 2 accelerable (set[s] is the self-loop byte set).
-    accel_kind: std.ArrayList(u8),
-    accel_set: std.ArrayList([256]bool),
-    keys: std.ArrayList([]u8),
-    map: std.StringHashMapUnmanaged(i32), // key bytes -> dfa index
+    accel: std.ArrayList(Accel),
+    accel_sets: std.ArrayList([256]bool),
+    key_arena: std.ArrayList(u8),
+    key_spans: std.ArrayList(KeySpan),
+    map: std.HashMapUnmanaged(KeySpan, i32, KeyMapContext, std.hash_map.default_max_load_percentage),
 
-    start_cache: [32]i32, // start state per look-behind flag combination
+    start_cache: [32]i32, // start state id per look-behind flag combination
     overflow: bool,
+    resets: u8,
 
     // scratch reused across steps
-    move_buf: []u8,
-    closure_buf: []u8,
+    move_buf: []u64,
+    closure_buf: []u64,
     stack: std.ArrayList(usize),
     // ordered-mode scratch: the depth-first frames, the quantifier loops each
     // path entered since the last consumed byte, and two NFA-state lists
@@ -144,48 +326,124 @@ pub const LazyDfa = struct {
 
     fn initMode(allocator: std.mem.Allocator, nfa: *compiler.NFA, flags: common.CompileFlags, unanchored: bool) !LazyDfa {
         const num_states = nfa.states.items.len;
-        const word_count = (num_states + 7) / 8;
-        // Look-behind flags only matter when some state has an anchor transition;
-        // otherwise keeping them at 0 avoids splitting DFA states by context.
+        const word_count = (num_states + 63) / 64;
+
         var anchored = false;
+        var has_start_anchor = false;
+        var has_word_anchor = false;
         var line_anchor = false;
-        for (nfa.states.items) |st| {
+
+        var classes: [256]ByteMask = undefined;
+        classes[0] = .{
+            std.math.maxInt(u64),
+            std.math.maxInt(u64),
+            std.math.maxInt(u64),
+            std.math.maxInt(u64),
+        };
+        var byte_class: [256]u8 = @splat(0);
+        var class_count: usize = 1;
+
+        var accept_ids: std.ArrayList(usize) = .empty;
+        errdefer accept_ids.deinit(allocator);
+
+        for (nfa.states.items, 0..) |st, st_id| {
+            if (st.is_accepting) try accept_ids.append(allocator, st_id);
             for (st.transitions.items) |t| {
-                if (t.transition_type == .literal_assertion) return error.NotImplemented;
-                if (t.transition_type == .anchor) {
-                    if (t.data.anchor == .end_text_before_newline) return error.NotImplemented;
-                    anchored = true;
-                    if (t.data.anchor == .start_line or t.data.anchor == .end_line) line_anchor = true;
+                switch (t.transition_type) {
+                    .literal_assertion => return error.NotImplemented,
+                    .anchor => {
+                        if (t.data.anchor == .end_text_before_newline) return error.NotImplemented;
+                        anchored = true;
+                        switch (t.data.anchor) {
+                            .start_text => has_start_anchor = true,
+                            .start_line => {
+                                has_start_anchor = true;
+                                line_anchor = true;
+                            },
+                            .end_line => line_anchor = true,
+                            .word_boundary, .non_word_boundary => has_word_anchor = true,
+                            .end_text => {},
+                            .end_text_before_newline => unreachable,
+                        }
+                    },
+                    .char => refineSingleByte(&classes, &byte_class, &class_count, t.data.char),
+                    .any => if (!flags.dot_all) refineSingleByte(&classes, &byte_class, &class_count, '\n'),
+                    .char_class => {
+                        var m: ByteMask = .{ 0, 0, 0, 0 };
+                        for (t.data.char_class.ranges) |r| {
+                            if (r.start <= r.end) maskSetRange(&m, r.start, r.end);
+                        }
+                        refineMask(&classes, &byte_class, &class_count, m);
+                    },
+                    .epsilon => {},
                 }
             }
         }
-        // Each buffer is freed if a later one cannot be allocated.
-        const start_closure = try allocator.alloc(u8, word_count);
+
+        const has_multiline_anchor = flags.multiline and line_anchor;
+        const ecma_lines = flags.ecmascript and has_multiline_anchor;
+        if (has_word_anchor) refineMask(&classes, &byte_class, &class_count, WORD_MASK);
+        if (has_multiline_anchor) refineSingleByte(&classes, &byte_class, &class_count, '\n');
+        if (ecma_lines) {
+            refineSingleByte(&classes, &byte_class, &class_count, '\r');
+            refineSingleByte(&classes, &byte_class, &class_count, 0xE2);
+            refineSingleByte(&classes, &byte_class, &class_count, 0x80);
+            refineSingleByte(&classes, &byte_class, &class_count, 0xA8);
+            refineSingleByte(&classes, &byte_class, &class_count, 0xA9);
+        }
+
+        var class_rep: [256]u8 = @splat(0);
+        for (0..class_count) |k| {
+            for (classes[k], 0..) |w, wi| {
+                if (w != 0) {
+                    class_rep[k] = @intCast(wi * 64 + @ctz(w));
+                    break;
+                }
+            }
+        }
+
+        const eof_sym = class_count;
+        const lt_lead_sym = class_count + 1;
+        const stride = if (ecma_lines) class_count + 2 else if (anchored) class_count + 1 else class_count;
+
+        const start_closure = try allocator.alloc(u64, word_count);
         errdefer allocator.free(start_closure);
-        const move_buf = try allocator.alloc(u8, word_count);
+        const move_buf = try allocator.alloc(u64, word_count);
         errdefer allocator.free(move_buf);
-        const closure_buf = try allocator.alloc(u8, word_count);
+        const closure_buf = try allocator.alloc(u64, word_count);
         var self: LazyDfa = .{
             .allocator = allocator,
             .nfa = nfa,
             .flags = flags,
             .num_states = num_states,
             .word_count = word_count,
-            .key_len = word_count + 1,
+            .key_len = word_count * @sizeOf(u64) + 1,
             .anchored = anchored,
-            .ordered = flags.ecmascript and !unanchored,
-            .ecma_lines = flags.ecmascript and flags.multiline and line_anchor,
+            .has_start_anchor = has_start_anchor,
+            .has_word_anchor = has_word_anchor,
+            .has_multiline_anchor = has_multiline_anchor,
+            .ecma_lines = ecma_lines,
             .unanchored = unanchored,
+            .ordered = flags.ecmascript and !unanchored,
+            .byte_class = byte_class,
+            .class_rep = class_rep,
+            .class_count = class_count,
+            .eof_sym = eof_sym,
+            .lt_lead_sym = lt_lead_sym,
+            .stride = stride,
             .start_closure = start_closure,
+            .accept_ids = accept_ids,
             .trans = .empty,
             .acc = .empty,
             .acc_state = .empty,
-            .accel_kind = .empty,
-            .accel_set = .empty,
-            .keys = .empty,
-            .map = .{},
+            .accel = .empty,
+            .accel_sets = .empty,
+            .key_arena = .empty,
+            .key_spans = .empty,
+            .map = .empty,
             .start_cache = @splat(UNCOMPUTED),
             .overflow = false,
+            .resets = 0,
             .move_buf = move_buf,
             .closure_buf = closure_buf,
             .stack = .empty,
@@ -199,29 +457,54 @@ pub const LazyDfa = struct {
         // so this is epsilon-only.
         @memset(self.start_closure, 0);
         @memset(self.move_buf, 0);
-        bitSet(self.move_buf, nfa.start_state);
-        self.closure(self.move_buf, 0, self.start_closure) catch {
-            // Fall back to just the start state if scratch closure fails (OOM).
-            @memset(self.start_closure, 0);
-            bitSet(self.start_closure, nfa.start_state);
-        };
+        if (nfa.start_state < num_states) {
+            bitSet(self.move_buf, nfa.start_state);
+            self.closure(self.move_buf, 0, self.start_closure) catch {
+                @memset(self.start_closure, 0);
+                bitSet(self.start_closure, nfa.start_state);
+            };
+        }
         @memset(self.move_buf, 0);
         return self;
     }
 
     /// DFA states built so far.
     pub fn stateCount(self: *const LazyDfa) usize {
-        return self.keys.items.len;
+        return self.key_spans.items.len;
+    }
+
+    /// Flush all materialized DFA states while retaining backing allocations.
+    /// Safe to call between top-level scans so a long-lived `Matcher` is not
+    /// permanently locked out after one complex input hits `MAX_STATES`.
+    pub fn reset(self: *LazyDfa) void {
+        self.trans.clearRetainingCapacity();
+        self.acc.clearRetainingCapacity();
+        self.acc_state.clearRetainingCapacity();
+        self.accel.clearRetainingCapacity();
+        self.accel_sets.clearRetainingCapacity();
+        self.key_arena.clearRetainingCapacity();
+        self.key_spans.clearRetainingCapacity();
+        self.map.clearRetainingCapacity();
+        self.start_cache = @splat(UNCOMPUTED);
+        self.overflow = false;
+    }
+
+    inline fn maybeResetBeforeScan(self: *LazyDfa) void {
+        if (self.key_spans.items.len >= MAX_STATES and self.resets < MAX_RESETS) {
+            self.reset();
+            self.resets += 1;
+        }
     }
 
     pub fn deinit(self: *LazyDfa) void {
-        for (self.keys.items) |k| self.allocator.free(k);
-        self.keys.deinit(self.allocator);
+        self.accept_ids.deinit(self.allocator);
         self.trans.deinit(self.allocator);
         self.acc.deinit(self.allocator);
         self.acc_state.deinit(self.allocator);
-        self.accel_kind.deinit(self.allocator);
-        self.accel_set.deinit(self.allocator);
+        self.accel.deinit(self.allocator);
+        self.accel_sets.deinit(self.allocator);
+        self.key_arena.deinit(self.allocator);
+        self.key_spans.deinit(self.allocator);
         self.map.deinit(self.allocator);
         self.allocator.free(self.start_closure);
         self.allocator.free(self.move_buf);
@@ -233,35 +516,36 @@ pub const LazyDfa = struct {
         self.onext.deinit(self.allocator);
     }
 
-    inline fn bitSet(buf: []u8, i: usize) void {
-        buf[i >> 3] |= (@as(u8, 1) << @intCast(i & 7));
+    inline fn bitSet(buf: []u64, i: usize) void {
+        buf[i >> 6] |= (@as(u64, 1) << @intCast(i & 63));
     }
-    inline fn bitTest(buf: []const u8, i: usize) bool {
-        return (buf[i >> 3] & (@as(u8, 1) << @intCast(i & 7))) != 0;
+    inline fn bitTest(buf: []const u64, i: usize) bool {
+        return (buf[i >> 6] & (@as(u64, 1) << @intCast(i & 63))) != 0;
     }
 
     inline fn isWordByte(c: u8) bool {
-        return common.CharClasses.word.matches(c);
+        return (WORD_MASK[c >> 6] & (@as(u64, 1) << @intCast(c & 63))) != 0;
     }
 
     /// Bitmask of the empty-width assertions (indexed by `@intFromEnum(AnchorType)`)
     /// that hold at the boundary described by the entry `flags` and the symbol
-    /// `sym` about to be read (`sym == EOF` at end of input). Mirrors the anchor
-    /// evaluation in `vm.addEpsilonClosure` exactly.
+    /// class `sym` about to be read (`sym == eof_sym` at end of input).
     fn emptyMask(self: *const LazyDfa, flags: u8, sym: usize) u8 {
         const at_start = (flags & FLAG_START) != 0;
         const prev_word = (flags & FLAG_PREV_WORD) != 0;
         const prev_nl = (flags & FLAG_PREV_NL) != 0;
-        const at_eof = sym == EOF;
+        const at_eof = sym == self.eof_sym;
+        const is_lt = self.ecma_lines and sym == self.lt_lead_sym;
+        const c: u8 = if (at_eof) 0 else if (is_lt) 0xE2 else self.class_rep[sym];
 
         const begin_text = at_start;
         const end_text = at_eof;
         const begin_line = if (self.flags.multiline) (at_start or prev_nl) else at_start;
         const end_line = if (self.flags.multiline)
-            (at_eof or sym == '\n' or (self.ecma_lines and (sym == '\r' or sym == LT_LEAD)))
+            (at_eof or c == '\n' or (self.ecma_lines and (c == '\r' or is_lt)))
         else
             at_eof;
-        const cur_word = sym < 256 and isWordByte(@intCast(sym));
+        const cur_word = !at_eof and isWordByte(c);
         const word_boundary = prev_word != cur_word;
 
         var m: u8 = 0;
@@ -275,17 +559,57 @@ pub const LazyDfa = struct {
     }
 
     /// Expand `seed` into a closed set in `out`, following epsilon transitions
-    /// always and anchor transitions whose assertion bit is set in `mask`. With
-    /// `mask == 0` this is the plain epsilon closure (used to store moved sets,
-    /// whose anchors are evaluated on the next step instead).
-    fn closure(self: *LazyDfa, seed: []const u8, mask: u8, out: []u8) !void {
+    /// always and anchor transitions whose assertion bit is set in `mask`.
+    fn closure(self: *LazyDfa, seed: []const u64, mask: u8, out: []u64) !void {
         @memset(out, 0);
         self.stack.clearRetainingCapacity();
-        var i: usize = 0;
-        while (i < self.num_states) : (i += 1) {
-            if (bitTest(seed, i)) {
-                bitSet(out, i);
-                try self.stack.append(self.allocator, i);
+        for (seed, 0..) |word, wi| {
+            var w = word;
+            const base = wi * 64;
+            while (w != 0) {
+                const bit = @ctz(w);
+                w &= w - 1;
+                const id = base + bit;
+                bitSet(out, id);
+                try self.stack.append(self.allocator, id);
+            }
+        }
+        while (self.stack.pop()) |id| {
+            const state = &self.nfa.states.items[id];
+            for (state.transitions.items) |t| {
+                switch (t.transition_type) {
+                    .epsilon => {
+                        if (!bitTest(out, t.to)) {
+                            bitSet(out, t.to);
+                            try self.stack.append(self.allocator, t.to);
+                        }
+                    },
+                    .anchor => {
+                        const bit = @as(u8, 1) << @backingInt(t.data.anchor);
+                        if (mask & bit != 0 and !bitTest(out, t.to)) {
+                            bitSet(out, t.to);
+                            try self.stack.append(self.allocator, t.to);
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+    }
+
+    fn closureFromBytes(self: *LazyDfa, seed_bytes: []const u8, mask: u8, out: []u64) !void {
+        const seed_words = std.mem.bytesAsSlice(u64, seed_bytes);
+        @memset(out, 0);
+        self.stack.clearRetainingCapacity();
+        for (seed_words, 0..) |word, wi| {
+            var w = word;
+            const base = wi * 64;
+            while (w != 0) {
+                const bit = @ctz(w);
+                w &= w - 1;
+                const id = base + bit;
+                bitSet(out, id);
+                try self.stack.append(self.allocator, id);
             }
         }
         while (self.stack.pop()) |id| {
@@ -320,132 +644,147 @@ pub const LazyDfa = struct {
         };
     }
 
-    fn hasAccepting(self: *const LazyDfa, set: []const u8) bool {
-        var i: usize = 0;
-        while (i < self.num_states) : (i += 1) {
-            if (bitTest(set, i) and self.nfa.states.items[i].is_accepting) return true;
+    inline fn hasAccepting(self: *const LazyDfa, set: []const u64) bool {
+        for (self.accept_ids.items) |acc_id| {
+            if (bitTest(set, acc_id)) return true;
         }
         return false;
     }
 
-    /// Maximum supported key length (NFA-set bytes + 1 flag byte) for the
-    /// stack-composed lookup key. Larger NFAs bail to the slower engine.
-    const MAX_KEY: usize = 2048;
-
     /// Intern a closed NFA-state set plus look-behind `flags` as a DFA state,
-    /// returning its index. May reallocate `trans`/`acc`/`keys` — callers must
-    /// re-fetch cached slices afterwards.
-    fn intern(self: *LazyDfa, set: []const u8, flags: u8) Error!i32 {
+    /// returning its index. May reallocate `trans`/`acc`/`key_arena` — callers
+    /// must re-fetch cached slices afterwards.
+    fn intern(self: *LazyDfa, set: []const u64, flags: u8) Error!i32 {
         if (self.key_len > MAX_KEY) {
             self.overflow = true;
             return Error.DfaOverflow;
         }
-        // Compose the lookup key = set bytes followed by the flag byte.
         var key_buf: [MAX_KEY]u8 = undefined;
-        @memcpy(key_buf[0..self.word_count], set[0..self.word_count]);
-        key_buf[self.word_count] = flags;
+        const set_bytes = std.mem.sliceAsBytes(set);
+        @memcpy(key_buf[0..set_bytes.len], set_bytes);
+        key_buf[set_bytes.len] = flags;
         const key = key_buf[0..self.key_len];
 
-        if (self.map.get(key)) |idx| return idx;
-        if (self.keys.items.len >= MAX_STATES) {
+        if (self.map.getAdapted(key, KeyLookupAdapter{ .arena = &self.key_arena })) |idx| return idx;
+        if (self.key_spans.items.len >= MAX_STATES) {
             self.overflow = true;
             return Error.DfaOverflow;
         }
-        // Reserve everything first, so a failed allocation leaves no partly
-        // added state behind: the tables stay one row per key, and `owned` is
-        // freed only while nothing else refers to it. (Appending one table at a
-        // time used to leave `trans` and `acc` a row ahead of `keys`, and a
-        // failed `map.put` freed a key `keys` still held, which `deinit` then
-        // freed again.)
-        try self.trans.ensureUnusedCapacity(self.allocator, ALPHA);
-        try self.acc.ensureUnusedCapacity(self.allocator, ALPHA);
+        // Reserve everything first so OOM leaves no partial state behind.
+        try self.trans.ensureUnusedCapacity(self.allocator, self.stride);
+        if (self.anchored) try self.acc.ensureUnusedCapacity(self.allocator, self.stride);
         try self.acc_state.ensureUnusedCapacity(self.allocator, 1);
-        try self.accel_kind.ensureUnusedCapacity(self.allocator, 1);
-        try self.accel_set.ensureUnusedCapacity(self.allocator, 1);
-        try self.keys.ensureUnusedCapacity(self.allocator, 1);
-        try self.map.ensureUnusedCapacity(self.allocator, 1);
-        const owned = try self.allocator.dupe(u8, key);
+        try self.accel.ensureUnusedCapacity(self.allocator, 1);
+        try self.key_arena.ensureUnusedCapacity(self.allocator, key.len);
+        try self.key_spans.ensureUnusedCapacity(self.allocator, 1);
+        try self.map.ensureUnusedCapacityContext(self.allocator, 1, .{ .arena = &self.key_arena });
 
-        const idx: i32 = @intCast(self.keys.items.len);
-        self.trans.appendNTimesAssumeCapacity(UNCOMPUTED, ALPHA);
-        self.acc.appendNTimesAssumeCapacity(false, ALPHA);
+        const idx: i32 = @intCast(self.key_spans.items.len);
+        const off: u32 = @intCast(self.key_arena.items.len);
+        self.key_arena.appendSliceAssumeCapacity(key);
+        const span: KeySpan = .{ .off = off, .len = @intCast(key.len) };
+
+        self.trans.appendNTimesAssumeCapacity(UNCOMPUTED, self.stride);
+        if (self.anchored) self.acc.appendNTimesAssumeCapacity(false, self.stride);
         self.acc_state.appendAssumeCapacity(self.hasAccepting(set));
-        self.accel_kind.appendAssumeCapacity(0);
-        self.accel_set.appendAssumeCapacity(undefined);
-        self.keys.appendAssumeCapacity(owned);
-        self.map.putAssumeCapacity(owned, idx);
+        self.accel.appendAssumeCapacity(.{});
+        self.key_spans.appendAssumeCapacity(span);
+        self.map.putAssumeCapacityContext(span, idx, .{ .arena = &self.key_arena });
         return idx;
     }
 
-    inline fn stateSet(self: *const LazyDfa, idx: i32) []const u8 {
-        return self.keys.items[@intCast(idx)][0..self.word_count];
+    inline fn stateKey(self: *const LazyDfa, idx: i32) []const u8 {
+        const span = self.key_spans.items[@intCast(idx)];
+        return self.key_arena.items[span.off .. span.off + span.len];
+    }
+    inline fn stateSetBytes(self: *const LazyDfa, idx: i32) []const u8 {
+        return self.stateKey(idx)[0 .. self.word_count * @sizeOf(u64)];
     }
     inline fn stateFlags(self: *const LazyDfa, idx: i32) u8 {
-        return self.keys.items[@intCast(idx)][self.word_count];
+        return self.stateKey(idx)[self.word_count * @sizeOf(u64)];
+    }
+
+    inline fn nextContextFlags(self: *const LazyDfa, prev_flags: u8, c: u8, is_lt_lead: bool) u8 {
+        if (!self.anchored) return 0;
+        var new_flags: u8 = 0; // not at start after consuming a byte
+        if (self.has_word_anchor and isWordByte(c)) new_flags |= FLAG_PREV_WORD;
+        if (self.has_multiline_anchor and c == '\n') new_flags |= FLAG_PREV_NL;
+        if (self.ecma_lines) {
+            if (c == '\r') {
+                new_flags |= FLAG_PREV_NL;
+            } else if (is_lt_lead) {
+                new_flags |= FLAG_LT2;
+            } else if (prev_flags & FLAG_LT2 != 0 and c == 0x80) {
+                new_flags |= FLAG_LT1;
+            } else if (prev_flags & FLAG_LT1 != 0 and (c == 0xA8 or c == 0xA9)) {
+                new_flags |= FLAG_PREV_NL;
+            }
+        }
+        return new_flags;
     }
 
     /// Compute and cache the transition and accept bit for `dfa_index` on symbol
-    /// `sym` (0..=EOF). Slow path of stepping; may grow the tables.
+    /// class `sym` (`0..stride`). Slow path of stepping; may grow the tables.
     fn computeStep(self: *LazyDfa, dfa_index: i32, sym: usize) Error!i32 {
         if (self.ordered) return self.computeStepOrdered(dfa_index, sym);
         const flags = self.stateFlags(dfa_index);
-        const mask = self.emptyMask(flags, sym);
+        const mask = if (self.anchored) self.emptyMask(flags, sym) else 0;
         // Follow enabled anchors + epsilon from the stored (epsilon-closed) set.
-        try self.closure(self.stateSet(dfa_index), mask, self.closure_buf);
-        const accept_val = self.hasAccepting(self.closure_buf);
+        if (self.anchored) {
+            try self.closureFromBytes(self.stateSetBytes(dfa_index), mask, self.closure_buf);
+        } else {
+            // Stored set is already epsilon-closed when anchor-free: copy words directly.
+            const src = std.mem.bytesAsSlice(u64, self.stateSetBytes(dfa_index));
+            @memcpy(self.closure_buf, src);
+        }
+        const accept_val = if (self.anchored) self.hasAccepting(self.closure_buf) else false;
 
         var result: i32 = DEAD;
-        if (sym != EOF) {
-            const c: u8 = if (sym == LT_LEAD) 0xE2 else @intCast(sym);
-            // Move on the byte from the anchor-closed set.
+        if (!self.anchored or sym != self.eof_sym) {
+            const is_lt = self.ecma_lines and sym == self.lt_lead_sym;
+            const c: u8 = if (is_lt) 0xE2 else self.class_rep[sym];
             @memset(self.move_buf, 0);
             var any_move = false;
-            var i: usize = 0;
-            while (i < self.num_states) : (i += 1) {
-                if (!bitTest(self.closure_buf, i)) continue;
-                for (self.nfa.states.items[i].transitions.items) |t| {
-                    if (self.matchesByte(t, c)) {
-                        bitSet(self.move_buf, t.to);
-                        any_move = true;
+            for (self.closure_buf, 0..) |word, wi| {
+                var w = word;
+                const base = wi * 64;
+                while (w != 0) {
+                    const bit = @ctz(w);
+                    w &= w - 1;
+                    const id = base + bit;
+                    for (self.nfa.states.items[id].transitions.items) |t| {
+                        if (self.matchesByte(t, c)) {
+                            bitSet(self.move_buf, t.to);
+                            any_move = true;
+                        }
                     }
                 }
             }
-            // Unanchored search re-seeds the start state on every byte so a match
-            // may begin at the next position (an implicit `.*` prefix). The seeded
-            // states inherit the just-consumed byte's look-behind context.
-            if (self.unanchored) {
-                var w: usize = 0;
-                while (w < self.word_count) : (w += 1) self.move_buf[w] |= self.start_closure[w];
-                any_move = true;
-            }
-            if (any_move) {
-                var new_flags: u8 = 0; // not at start after consuming a byte
-                if (isWordByte(c)) new_flags |= FLAG_PREV_WORD;
-                if (c == '\n') new_flags |= FLAG_PREV_NL;
-                if (self.ecma_lines) {
-                    if (c == '\r') {
-                        new_flags |= FLAG_PREV_NL;
-                    } else if (sym == LT_LEAD) {
-                        new_flags |= FLAG_LT2;
-                    } else if (flags & FLAG_LT2 != 0 and c == 0x80) {
-                        new_flags |= FLAG_LT1;
-                    } else if (flags & FLAG_LT1 != 0 and (c == 0xA8 or c == 0xA9)) {
-                        new_flags |= FLAG_PREV_NL;
-                    }
+            if (any_move or self.unanchored) {
+                if (any_move) {
+                    try self.closure(self.move_buf, 0, self.closure_buf);
+                } else {
+                    @memset(self.closure_buf, 0);
                 }
-                // Store the epsilon-only closure of the moved set; its anchors
-                // are evaluated on the next step.
-                try self.closure(self.move_buf, 0, self.closure_buf);
-                result = try self.intern(self.closure_buf, if (self.anchored) new_flags else 0); // may realloc
+                // `start_closure` is already epsilon-closed; OR it *after*
+                // closing `move_buf` so we never re-traverse start epsilon edges.
+                if (self.unanchored) {
+                    for (0..self.word_count) |w| self.closure_buf[w] |= self.start_closure[w];
+                }
+                const new_flags = self.nextContextFlags(flags, c, is_lt);
+                result = try self.intern(self.closure_buf, new_flags); // may realloc
             }
         }
 
-        // Fold the target's (anchor-free) accept flag into the stored value so the
-        // hot loop needs no separate accept lookup. DEAD stays negative.
-        var stored = result;
-        if (result != DEAD and self.acc_state.items[@intCast(result)]) stored = result | ACCEPT_BIT;
-        self.trans.items[@as(usize, @intCast(dfa_index)) * ALPHA + sym] = stored;
-        self.acc.items[@as(usize, @intCast(dfa_index)) * ALPHA + sym] = accept_val;
+        // Store premultiplied target row offset + anchor-free accept bit.
+        var stored: i32 = DEAD;
+        if (result != DEAD) {
+            stored = @intCast(@as(usize, @intCast(result)) * self.stride);
+            if (self.acc_state.items[@intCast(result)]) stored |= ACCEPT_BIT;
+        }
+        const cell = @as(usize, @intCast(dfa_index)) * self.stride + sym;
+        self.trans.items[cell] = stored;
+        if (self.anchored) self.acc.items[cell] = accept_val;
         return stored;
     }
 
@@ -453,13 +792,11 @@ pub const LazyDfa = struct {
     const OLink = struct { loop: u32, parent: u32 };
     const OFrame = struct { state: u32, chain: u32 };
 
-    /// An ordered-mode state's look-behind flags and NFA-state list.
     inline fn orderedFlags(self: *const LazyDfa, idx: i32) u8 {
-        return self.keys.items[@intCast(idx)][0];
+        return self.stateKey(idx)[0];
     }
     inline fn orderedIds(self: *const LazyDfa, idx: i32) []align(1) const u32 {
-        const key = self.keys.items[@intCast(idx)];
-        return std.mem.bytesAsSlice(u32, key[1..]);
+        return std.mem.bytesAsSlice(u32, self.stateKey(idx)[1..]);
     }
 
     /// Intern a priority-ordered NFA-state list with look-behind `flags`.
@@ -474,44 +811,34 @@ pub const LazyDfa = struct {
         @memcpy(key_buf[1..len], std.mem.sliceAsBytes(ids));
         const key = key_buf[0..len];
 
-        if (self.map.get(key)) |idx| return idx;
-        if (self.keys.items.len >= MAX_STATES) {
+        if (self.map.getAdapted(key, KeyLookupAdapter{ .arena = &self.key_arena })) |idx| return idx;
+        if (self.key_spans.items.len >= MAX_STATES) {
             self.overflow = true;
             return Error.DfaOverflow;
         }
-        // Whether arriving here is a match, for the anchor-free hot loop (whose
-        // closure does not depend on the next symbol).
         const accepts = try self.closureOrdered(ids, 0, null);
-        // Reserve everything before adding, as `intern` does, so a failed
-        // allocation leaves no partly added state and no key freed twice.
-        try self.trans.ensureUnusedCapacity(self.allocator, ALPHA);
-        try self.acc.ensureUnusedCapacity(self.allocator, ALPHA);
+        try self.trans.ensureUnusedCapacity(self.allocator, self.stride);
+        if (self.anchored) try self.acc.ensureUnusedCapacity(self.allocator, self.stride);
         try self.acc_state.ensureUnusedCapacity(self.allocator, 1);
-        try self.accel_kind.ensureUnusedCapacity(self.allocator, 1);
-        try self.accel_set.ensureUnusedCapacity(self.allocator, 1);
-        try self.keys.ensureUnusedCapacity(self.allocator, 1);
-        try self.map.ensureUnusedCapacity(self.allocator, 1);
-        const owned = try self.allocator.dupe(u8, key);
+        try self.accel.ensureUnusedCapacity(self.allocator, 1);
+        try self.key_arena.ensureUnusedCapacity(self.allocator, key.len);
+        try self.key_spans.ensureUnusedCapacity(self.allocator, 1);
+        try self.map.ensureUnusedCapacityContext(self.allocator, 1, .{ .arena = &self.key_arena });
 
-        const idx: i32 = @intCast(self.keys.items.len);
-        self.trans.appendNTimesAssumeCapacity(UNCOMPUTED, ALPHA);
-        self.acc.appendNTimesAssumeCapacity(false, ALPHA);
+        const idx: i32 = @intCast(self.key_spans.items.len);
+        const off: u32 = @intCast(self.key_arena.items.len);
+        self.key_arena.appendSliceAssumeCapacity(key);
+        const span: KeySpan = .{ .off = off, .len = @intCast(key.len) };
+
+        self.trans.appendNTimesAssumeCapacity(UNCOMPUTED, self.stride);
+        if (self.anchored) self.acc.appendNTimesAssumeCapacity(false, self.stride);
         self.acc_state.appendAssumeCapacity(accepts);
-        self.accel_kind.appendAssumeCapacity(0);
-        self.accel_set.appendAssumeCapacity(undefined);
-        self.keys.appendAssumeCapacity(owned);
-        self.map.putAssumeCapacity(owned, idx);
+        self.accel.appendAssumeCapacity(.{});
+        self.key_spans.appendAssumeCapacity(span);
+        self.map.putAssumeCapacityContext(span, idx, .{ .arena = &self.key_arena });
         return idx;
     }
 
-    /// The closure of `seeds` in priority order: each seed's epsilon and
-    /// enabled-anchor successors depth-first in transition order, a state kept
-    /// for the first path that reaches it. The consuming states go to `out` in
-    /// that order. Returns true, and stops, at the first accepting state: every
-    /// state after it has lower priority, and leftmost-first drops them. A
-    /// path that ends a quantifier iteration it entered without consuming is
-    /// dropped without claiming the state (RepeatMatcher, 22.2.2.3.1), as in
-    /// `vm.matchAtLeftmostFirst`.
     fn closureOrdered(self: *LazyDfa, seeds: []align(1) const u32, mask: u8, out: ?*std.ArrayList(u32)) Error!bool {
         if (out) |o| o.clearRetainingCapacity();
         const visited = self.closure_buf;
@@ -566,17 +893,15 @@ pub const LazyDfa = struct {
         return false;
     }
 
-    /// `computeStep` for ordered mode: close the state's list at this boundary,
-    /// then move its consuming states on the byte, in order, keeping the first
-    /// arrival at each target.
     fn computeStepOrdered(self: *LazyDfa, dfa_index: i32, sym: usize) Error!i32 {
         const flags = self.orderedFlags(dfa_index);
-        const mask = self.emptyMask(flags, sym);
+        const mask = if (self.anchored) self.emptyMask(flags, sym) else 0;
         const accept_val = try self.closureOrdered(self.orderedIds(dfa_index), mask, &self.olist);
 
         var result: i32 = DEAD;
-        if (sym != EOF) {
-            const c: u8 = if (sym == LT_LEAD) 0xE2 else @intCast(sym);
+        if (!self.anchored or sym != self.eof_sym) {
+            const is_lt = self.ecma_lines and sym == self.lt_lead_sym;
+            const c: u8 = if (is_lt) 0xE2 else self.class_rep[sym];
             self.onext.clearRetainingCapacity();
             @memset(self.move_buf, 0);
             for (self.olist.items) |id| {
@@ -587,28 +912,19 @@ pub const LazyDfa = struct {
                 }
             }
             if (self.onext.items.len != 0) {
-                var new_flags: u8 = 0;
-                if (isWordByte(c)) new_flags |= FLAG_PREV_WORD;
-                if (c == '\n') new_flags |= FLAG_PREV_NL;
-                if (self.ecma_lines) {
-                    if (c == '\r') {
-                        new_flags |= FLAG_PREV_NL;
-                    } else if (sym == LT_LEAD) {
-                        new_flags |= FLAG_LT2;
-                    } else if (flags & FLAG_LT2 != 0 and c == 0x80) {
-                        new_flags |= FLAG_LT1;
-                    } else if (flags & FLAG_LT1 != 0 and (c == 0xA8 or c == 0xA9)) {
-                        new_flags |= FLAG_PREV_NL;
-                    }
-                }
-                result = try self.internOrdered(self.onext.items, if (self.anchored) new_flags else 0); // may realloc
+                const new_flags = self.nextContextFlags(flags, c, is_lt);
+                result = try self.internOrdered(self.onext.items, new_flags); // may realloc
             }
         }
 
-        var stored = result;
-        if (result != DEAD and self.acc_state.items[@intCast(result)]) stored = result | ACCEPT_BIT;
-        self.trans.items[@as(usize, @intCast(dfa_index)) * ALPHA + sym] = stored;
-        self.acc.items[@as(usize, @intCast(dfa_index)) * ALPHA + sym] = accept_val;
+        var stored: i32 = DEAD;
+        if (result != DEAD) {
+            stored = @intCast(@as(usize, @intCast(result)) * self.stride);
+            if (self.acc_state.items[@intCast(result)]) stored |= ACCEPT_BIT;
+        }
+        const cell = @as(usize, @intCast(dfa_index)) * self.stride + sym;
+        self.trans.items[cell] = stored;
+        if (self.anchored) self.acc.items[cell] = accept_val;
         return stored;
     }
 
@@ -617,14 +933,12 @@ pub const LazyDfa = struct {
     fn startFlags(self: *const LazyDfa, input: []const u8, start: usize) u8 {
         if (!self.anchored) return 0;
         var f: u8 = 0;
-        if (start == 0) f |= FLAG_START;
+        if (self.has_start_anchor and start == 0) f |= FLAG_START;
         if (start > 0) {
             const prev = input[start - 1];
-            if (isWordByte(prev)) f |= FLAG_PREV_WORD;
-            if (prev == '\n') f |= FLAG_PREV_NL;
+            if (self.has_word_anchor and isWordByte(prev)) f |= FLAG_PREV_WORD;
+            if (self.has_multiline_anchor and prev == '\n') f |= FLAG_PREV_NL;
             if (self.ecma_lines) {
-                // A scan can begin inside U+2028/U+2029; the bits carry `^` to
-                // the byte after its last one.
                 if (common.lineTerminatorBefore(input, start, self.flags)) {
                     f |= FLAG_PREV_NL;
                 } else if (common.isLsPsAt(input, start - 1)) {
@@ -637,12 +951,12 @@ pub const LazyDfa = struct {
         return f;
     }
 
-    /// The table column for `input[p]`: `LT_LEAD` for an `E2` that starts
-    /// U+2028/U+2029 when ECMAScript line anchors need to see it, else the byte.
+    /// The table column for `input[p]`: `lt_lead_sym` for an `E2` that starts
+    /// U+2028/U+2029 when ECMAScript line anchors need to see it, else the byte class.
     inline fn symAt(self: *const LazyDfa, input: []const u8, p: usize) usize {
         const c = input[p];
-        if (c == 0xE2 and self.ecma_lines and common.isLsPsAt(input, p)) return LT_LEAD;
-        return c;
+        if (c == 0xE2 and self.ecma_lines and common.isLsPsAt(input, p)) return self.lt_lead_sym;
+        return self.byte_class[c];
     }
 
     fn getStart(self: *LazyDfa, flags: u8) Error!i32 {
@@ -652,11 +966,7 @@ pub const LazyDfa = struct {
             self.start_cache[flags] = idx;
             return idx;
         }
-        const seed = self.move_buf; // borrow as scratch
-        @memset(seed, 0);
-        bitSet(seed, self.nfa.start_state);
-        try self.closure(seed, 0, self.closure_buf); // epsilon-only; anchors evaluated per step
-        const idx = try self.intern(self.closure_buf, flags);
+        const idx = try self.intern(self.start_closure, flags);
         self.start_cache[flags] = idx;
         return idx;
     }
@@ -666,82 +976,147 @@ pub const LazyDfa = struct {
     pub const Scan = struct { end: ?usize, stop: usize };
 
     /// Longest match starting at `start` (identical boundaries to `vm.matchAt`),
-    /// reporting where the scan stopped. Hot loop caches the flat slices and
-    /// re-fetches only when a transition is computed (which may grow them).
+    /// reporting where the scan stopped.
     pub fn longestMatchFrom(self: *LazyDfa, input: []const u8, start: usize) Error!Scan {
-        var s: i32 = try self.getStart(self.startFlags(input, start));
+        self.maybeResetBeforeScan();
+        const start_id = try self.getStart(self.startFlags(input, start));
+        var row: usize = @as(usize, @intCast(start_id)) * self.stride;
         var last: ?usize = null;
         var p = start;
 
         if (!self.anchored) {
-            // Branch-reduced hot loop: accept and dead are folded into the stored
-            // transition value, so the common step is a single signed compare.
             var trans = self.trans.items;
-            if (self.acc_state.items[@intCast(s)]) last = start; // empty/start match
+            const bc = &self.byte_class;
+            if (self.acc_state.items[@intCast(start_id)]) last = start;
             while (p < input.len) {
-                const t = trans[@as(usize, @intCast(s)) * ALPHA + input[p]];
+                const t = trans[row + bc[input[p]]];
                 if (t < 0) {
                     if (t == UNCOMPUTED) {
-                        _ = try self.computeStep(s, input[p]);
-                        trans = self.trans.items; // re-fetch after possible realloc
-                        continue; // re-read the now-computed cell
+                        _ = try self.computeStep(@intCast(row / self.stride), bc[input[p]]);
+                        trans = self.trans.items;
+                        continue;
                     }
                     break; // DEAD
                 }
-                s = t & STATE_MASK;
+                row = @intCast(t & STATE_MASK);
                 p += 1;
-                if (t >= ACCEPT_BIT) last = p; // arrived in an accepting state
+                if (t >= ACCEPT_BIT) last = p;
             }
             return .{ .end = last, .stop = p };
         }
 
-        // Anchored: acceptance is byte-dependent (assertions), so consult the
-        // wide accept table and evaluate the EOF column for trailing `$`/`\b`.
         var trans = self.trans.items;
         var acc = self.acc.items;
         while (true) {
-            const sym: usize = if (p < input.len) self.symAt(input, p) else EOF;
-            const row = @as(usize, @intCast(s)) * ALPHA + sym;
-            var t = trans[row];
+            const sym: usize = if (p < input.len) self.symAt(input, p) else self.eof_sym;
+            const cell = row + sym;
+            var t = trans[cell];
             if (t == UNCOMPUTED) {
-                t = try self.computeStep(s, sym);
+                t = try self.computeStep(@intCast(row / self.stride), sym);
                 trans = self.trans.items;
                 acc = self.acc.items;
             }
-            if (acc[row]) last = p;
-            if (sym == EOF) break;
+            if (acc[cell]) last = p;
+            if (sym == self.eof_sym) break;
             if (t == DEAD) break;
-            s = t & STATE_MASK;
+            row = @intCast(t & STATE_MASK);
             p += 1;
         }
         return .{ .end = last, .stop = p };
     }
 
+    /// Analyze state `s`'s self-looping byte classes (only `class_count` transitions
+    /// needed!) and build a compact SIMD exit-byte or table accelerator.
+    fn prepAccel(self: *LazyDfa, s: usize) Error!void {
+        const s_row: i32 = @intCast(s * self.stride);
+        var cls_self: [256]bool = @splat(false);
+        for (0..self.class_count) |sym| {
+            const cell = s * self.stride + sym;
+            if (self.trans.items[cell] == UNCOMPUTED) _ = try self.computeStep(@intCast(s), sym);
+            const t = self.trans.items[cell];
+            cls_self[sym] = if (self.anchored)
+                (t >= 0 and (t & STATE_MASK) == s_row and !self.acc.items[cell])
+            else
+                (t >= 0 and t < ACCEPT_BIT and (t & STATE_MASK) == s_row);
+        }
+
+        var set: [256]bool = undefined;
+        var exit_bytes: [3]u8 = .{ 0, 0, 0 };
+        var exit_count: usize = 0;
+        for (0..256) |b| {
+            const is_self = cls_self[self.byte_class[b]] and !(self.ecma_lines and b == 0xE2);
+            set[b] = is_self;
+            if (!is_self) {
+                if (exit_count < 3) exit_bytes[exit_count] = @intCast(b);
+                exit_count += 1;
+            }
+        }
+
+        if (exit_count == 0) {
+            self.accel.items[s] = .{ .kind = 4 };
+        } else if (exit_count <= 3) {
+            self.accel.items[s] = .{ .kind = 2, .n = @intCast(exit_count), .bytes = exit_bytes };
+        } else if (256 - exit_count >= 32 and self.accel_sets.items.len < std.math.maxInt(u16)) {
+            const idx: u16 = @intCast(self.accel_sets.items.len);
+            try self.accel_sets.append(self.allocator, set);
+            self.accel.items[s] = .{ .kind = 3, .table_idx = idx };
+        } else {
+            self.accel.items[s] = .{ .kind = 1 };
+        }
+    }
+
+    inline fn skipSelfLoop(self: *const LazyDfa, accel: Accel, slice: []const u8, p: usize) usize {
+        return switch (accel.kind) {
+            2 => scanExitBytes(slice, p, accel.n, accel.bytes),
+            3 => blk: {
+                const set = &self.accel_sets.items[accel.table_idx];
+                var q = p;
+                while (q < slice.len and set[slice[q]]) q += 1;
+                break :blk q;
+            },
+            4 => slice.len,
+            else => p,
+        };
+    }
+
     /// Whether the pattern matches anywhere in `input`, in a single left-to-right
-    /// pass. Requires an unanchored (search-mode) DFA; the re-seeded start makes
-    /// every position a potential match start, so the first accepting state seen
-    /// proves a match exists. O(n) regardless of match sparsity.
+    /// pass. Requires an unanchored (search-mode) DFA.
     pub fn anyMatch(self: *LazyDfa, input: []const u8) Error!bool {
         std.debug.assert(self.unanchored);
-        var s: i32 = try self.getStart(self.startFlags(input, 0));
+        self.maybeResetBeforeScan();
+        const start_id = try self.getStart(self.startFlags(input, 0));
+        var row: usize = @as(usize, @intCast(start_id)) * self.stride;
         var p: usize = 0;
 
         if (!self.anchored) {
             var trans = self.trans.items;
-            if (self.acc_state.items[@intCast(s)]) return true;
+            const bc = &self.byte_class;
+            if (self.acc_state.items[@intCast(start_id)]) return true;
             while (p < input.len) {
-                const t = trans[@as(usize, @intCast(s)) * ALPHA + input[p]];
+                const t = trans[row + bc[input[p]]];
                 if (t < 0) {
                     if (t == UNCOMPUTED) {
-                        _ = try self.computeStep(s, input[p]);
+                        _ = try self.computeStep(@intCast(row / self.stride), bc[input[p]]);
                         trans = self.trans.items;
                         continue;
                     }
-                    return false; // DEAD (rare under re-seeded search)
+                    return false;
                 }
-                s = t & STATE_MASK;
+                const next_row: usize = @intCast(t & STATE_MASK);
                 p += 1;
                 if (t >= ACCEPT_BIT) return true;
+                if (next_row == row) {
+                    const s_id = row / self.stride;
+                    if (self.accel.items[s_id].kind == 0) {
+                        try self.prepAccel(s_id);
+                        trans = self.trans.items;
+                    }
+                    const a = self.accel.items[s_id];
+                    if (a.kind >= 2) {
+                        p = self.skipSelfLoop(a, input, p);
+                    }
+                }
+                row = next_row;
             }
             return false;
         }
@@ -749,76 +1124,31 @@ pub const LazyDfa = struct {
         var trans = self.trans.items;
         var acc = self.acc.items;
         while (true) {
-            const sym: usize = if (p < input.len) self.symAt(input, p) else EOF;
-            const row = @as(usize, @intCast(s)) * ALPHA + sym;
-            var t = trans[row];
+            const sym: usize = if (p < input.len) self.symAt(input, p) else self.eof_sym;
+            const cell = row + sym;
+            var t = trans[cell];
             if (t == UNCOMPUTED) {
-                t = try self.computeStep(s, sym);
+                t = try self.computeStep(@intCast(row / self.stride), sym);
                 trans = self.trans.items;
                 acc = self.acc.items;
             }
-            if (acc[row]) return true;
-            if (sym == EOF) return false;
-            if (t == DEAD) return false;
-            s = t & STATE_MASK;
+            if (acc[cell]) return true;
+            if (sym == self.eof_sym or t == DEAD) return false;
+            const next_row: usize = @intCast(t & STATE_MASK);
             p += 1;
-        }
-    }
-
-    /// Count newline-delimited lines containing a match, in a single pass over
-    /// the buffer — no per-line call/setup overhead. Requires an anchor-free
-    /// unanchored search DFA (the caller checks `!anchored`): the start state is
-    /// the same for every line, the search re-seed means a line never dies, and
-    /// matches never cross a '\n' (each line is scanned over [ls, le) only). For
-    /// each line, memchr finds the line end, then the DFA steps until a match
-    /// (early exit) — so matching lines cost only their prefix.
-    /// Record state `s`'s self-loop byte set (the bytes that stay in `s` without
-    /// accepting) so the hot loop can skip such runs. Materializes its 256
-    /// transitions once. Marks `s` non-accelerable if too few bytes loop.
-    fn prepAccel(self: *LazyDfa, s: usize) Error!void {
-        var set: [256]bool = undefined;
-        var loops: usize = 0;
-        var c: usize = 0;
-        while (c < 256) : (c += 1) {
-            if (self.trans.items[s * ALPHA + c] == UNCOMPUTED) _ = try self.computeStep(@intCast(s), c);
-            const t = self.trans.items[s * ALPHA + c];
-            const is_self = t >= 0 and t < ACCEPT_BIT and (t & STATE_MASK) == @as(i32, @intCast(s));
-            set[c] = is_self;
-            if (is_self) loops += 1;
-        }
-        if (loops >= 32) {
-            self.accel_set.items[s] = set;
-            self.accel_kind.items[s] = 2;
-        } else {
-            self.accel_kind.items[s] = 1;
-        }
-    }
-
-    /// `prepAccel` for an assertion-bearing (anchored) DFA, where acceptance is
-    /// byte-dependent and lives in `acc` rather than folded into the transition.
-    /// A byte is skippable only if it self-loops AND does not accept at that
-    /// position — so skipping the run can't miss a match (e.g. the `.` run in
-    /// `.+$`, which only accepts at EOF).
-    fn prepAccelAnchored(self: *LazyDfa, s: usize) Error!void {
-        var set: [256]bool = undefined;
-        var loops: usize = 0;
-        var c: usize = 0;
-        while (c < 256) : (c += 1) {
-            const row = s * ALPHA + c;
-            if (self.trans.items[row] == UNCOMPUTED) _ = try self.computeStep(@intCast(s), c);
-            const t = self.trans.items[row];
-            // An `E2` may start U+2028/U+2029, whose column is `LT_LEAD`: never
-            // skip one blindly.
-            const is_self = t >= 0 and (t & STATE_MASK) == @as(i32, @intCast(s)) and !self.acc.items[row] and
-                !(self.ecma_lines and c == 0xE2);
-            set[c] = is_self;
-            if (is_self) loops += 1;
-        }
-        if (loops >= 32) {
-            self.accel_set.items[s] = set;
-            self.accel_kind.items[s] = 2;
-        } else {
-            self.accel_kind.items[s] = 1;
+            if (next_row == row) {
+                const s_id = row / self.stride;
+                if (self.accel.items[s_id].kind == 0) {
+                    try self.prepAccel(s_id);
+                    trans = self.trans.items;
+                    acc = self.acc.items;
+                }
+                const a = self.accel.items[s_id];
+                if (a.kind >= 2) {
+                    p = self.skipSelfLoop(a, input, p);
+                }
+            }
+            row = next_row;
         }
     }
 
@@ -831,61 +1161,52 @@ pub const LazyDfa = struct {
                 c.* += 1;
             }
         }.f);
-        // Standalone count is atomic: a mid-scan overflow can't be resumed here,
-        // so surface it (the partial count is discarded by the caller).
         if (resume_at != null) return Error.DfaOverflow;
         return count;
     }
 
-    /// Match a single line `[ls, le)` against an anchor-free unanchored search
-    /// DFA. Inlined into the fused line loop; returns whether the line matched.
+    /// Match a single line `[ls, le)` against an anchor-free unanchored search DFA.
     inline fn lineMatchesUnanchored(
         self: *LazyDfa,
         input: []const u8,
         ls: usize,
         le: usize,
-        start_s: usize,
+        start_row: usize,
         start_accepts: bool,
     ) Error!bool {
         if (start_accepts) return true;
         var trans = self.trans.items;
-        var s = start_s;
+        const bc = &self.byte_class;
+        const line = input[0..le];
+        var row = start_row;
         var p = ls;
         while (p < le) {
-            // Accelerated state: skip the whole self-loop run at once.
-            if (self.accel_kind.items[s] == 2) {
-                const set = &self.accel_set.items[s];
-                while (p < le and set[input[p]]) p += 1;
-                if (p >= le) break;
-            }
-            const t = trans[s * ALPHA + input[p]];
+            const t = trans[row + bc[line[p]]];
             if (t == UNCOMPUTED) {
-                _ = try self.computeStep(@intCast(s), input[p]);
+                _ = try self.computeStep(@intCast(row / self.stride), bc[line[p]]);
                 trans = self.trans.items;
-                continue; // re-read the now-computed cell
+                continue;
             }
-            // unanchored search never produces DEAD (start is re-seeded).
-            const next: usize = @intCast(t & STATE_MASK);
+            if (t == DEAD) return false;
+            const next_row: usize = @intCast(t & STATE_MASK);
             p += 1;
             if (t >= ACCEPT_BIT) return true;
-            // Lazily promote a state the moment it's seen self-looping, so
-            // non-self-loop states never pay the materialization cost.
-            if (next == s and self.accel_kind.items[s] == 0) {
-                try self.prepAccel(s);
-                trans = self.trans.items;
+            if (next_row == row) {
+                const s_id = row / self.stride;
+                if (self.accel.items[s_id].kind == 0) {
+                    try self.prepAccel(s_id);
+                    trans = self.trans.items;
+                }
+                const a = self.accel.items[s_id];
+                if (a.kind >= 2) {
+                    p = self.skipSelfLoop(a, line, p);
+                }
             }
-            s = next;
+            row = next_row;
         }
         return false;
     }
 
-    /// Like `countMatchingLines`, but invokes `emit(ctx, line_start, line_end)`
-    /// for every matching line instead of counting — the shared engine behind
-    /// both the `-c` count path and the print path. `[line_start, line_end)`
-    /// excludes the trailing newline. Returns `null` on a complete pass, or the
-    /// start offset of the line at which the DFA overflowed (that line and all
-    /// after it are *not* reported) so the caller can resume with the general
-    /// matcher without double-reporting the lines already emitted.
     pub fn forMatchingLines(
         self: *LazyDfa,
         input: []const u8,
@@ -893,17 +1214,36 @@ pub const LazyDfa = struct {
         comptime emit: anytype,
     ) !?usize {
         std.debug.assert(self.unanchored and !self.anchored);
-        const start_i = self.getStart(0) catch |e| switch (e) {
+        self.maybeResetBeforeScan();
+        var start_i = self.getStart(0) catch |e| switch (e) {
             error.DfaOverflow => return @as(?usize, 0),
             else => return e,
         };
-        const start_s: usize = @intCast(start_i);
-        const start_accepts = self.acc_state.items[start_s]; // pattern matches empty
+        var start_s: usize = @intCast(start_i);
+        var start_row = start_s * self.stride;
+        var start_accepts = self.acc_state.items[start_s];
         var ls: usize = 0;
         while (true) {
             const le = std.mem.indexOfScalarPos(u8, input, ls, '\n') orelse input.len;
-            const matched = self.lineMatchesUnanchored(input, ls, le, start_s, start_accepts) catch |e| switch (e) {
-                error.DfaOverflow => return @as(?usize, ls),
+            const matched = self.lineMatchesUnanchored(input, ls, le, start_row, start_accepts) catch |e| switch (e) {
+                error.DfaOverflow => blk: {
+                    if (self.resets < MAX_RESETS) {
+                        self.reset();
+                        self.resets += 1;
+                        start_i = self.getStart(0) catch |e2| switch (e2) {
+                            error.DfaOverflow => return @as(?usize, ls),
+                            else => return e2,
+                        };
+                        start_s = @intCast(start_i);
+                        start_row = start_s * self.stride;
+                        start_accepts = self.acc_state.items[start_s];
+                        break :blk self.lineMatchesUnanchored(input, ls, le, start_row, start_accepts) catch |e2| switch (e2) {
+                            error.DfaOverflow => return @as(?usize, ls),
+                            else => return e2,
+                        };
+                    }
+                    return @as(?usize, ls);
+                },
                 else => return e,
             };
             if (matched) try emit(ctx, ls, le);
@@ -914,52 +1254,48 @@ pub const LazyDfa = struct {
     }
 
     /// Match a single line `[ls, le)` against an assertion-bearing (anchored)
-    /// DFA, treating the line as standalone text. Inlined into the fused loop.
+    /// DFA, treating the line as standalone text.
     inline fn lineMatchesAnchored(
         self: *LazyDfa,
         input: []const u8,
         ls: usize,
         le: usize,
-        start_s: i32,
+        start_row: usize,
     ) Error!bool {
         var trans = self.trans.items;
         var acc = self.acc.items;
-        var s: i32 = start_s;
+        const line = input[0..le];
+        var row = start_row;
         var p = ls;
         while (true) {
-            // Accelerated state: skip the whole non-accepting self-loop run.
-            if (self.accel_kind.items[@intCast(s)] == 2) {
-                const set = &self.accel_set.items[@intCast(s)];
-                while (p < le and set[input[p]]) p += 1;
-            }
-            const sym: usize = if (p < le) self.symAt(input[0..le], p) else EOF;
-            const row = @as(usize, @intCast(s)) * ALPHA + sym;
-            var t = trans[row];
+            const sym: usize = if (p < le) self.symAt(line, p) else self.eof_sym;
+            const cell = row + sym;
+            var t = trans[cell];
             if (t == UNCOMPUTED) {
-                t = try self.computeStep(s, sym);
+                t = try self.computeStep(@intCast(row / self.stride), sym);
                 trans = self.trans.items;
                 acc = self.acc.items;
             }
-            if (acc[row]) return true;
-            if (sym == EOF or t == DEAD) return false;
-            const next = t & STATE_MASK;
-            // Lazily promote the first time a state is seen self-looping.
-            if (next == s and self.accel_kind.items[@intCast(s)] == 0) {
-                try self.prepAccelAnchored(@intCast(s));
-                trans = self.trans.items;
-                acc = self.acc.items;
-            }
-            s = next;
+            if (acc[cell]) return true;
+            if (sym == self.eof_sym or t == DEAD) return false;
+            const next_row: usize = @intCast(t & STATE_MASK);
             p += 1;
+            if (next_row == row) {
+                const s_id = row / self.stride;
+                if (self.accel.items[s_id].kind == 0) {
+                    try self.prepAccel(s_id);
+                    trans = self.trans.items;
+                    acc = self.acc.items;
+                }
+                const a = self.accel.items[s_id];
+                if (a.kind >= 2) {
+                    p = self.skipSelfLoop(a, line, p);
+                }
+            }
+            row = next_row;
         }
     }
 
-    /// `forMatchingLines` for an assertion-bearing (anchored) DFA. Each line is
-    /// matched as its own standalone text — so `^`/`$` bind to the line edges and
-    /// the start flags are constant (`FLAG_START`) for every line — in one fused
-    /// pass over the buffer, avoiding the per-line `anyMatch` call/setup overhead.
-    /// `emit(ctx, line_start, line_end)` fires for each matching line; ranges
-    /// exclude the trailing newline. Overflow handling mirrors `forMatchingLines`.
     pub fn forMatchingLinesAnchored(
         self: *LazyDfa,
         input: []const u8,
@@ -967,16 +1303,33 @@ pub const LazyDfa = struct {
         comptime emit: anytype,
     ) !?usize {
         std.debug.assert(self.anchored);
-        // Every line begins a fresh text, so the start state never varies.
-        const start_s = self.getStart(self.startFlags(input, 0)) catch |e| switch (e) {
+        self.maybeResetBeforeScan();
+        const flags0 = self.startFlags(input, 0);
+        var start_s = self.getStart(flags0) catch |e| switch (e) {
             error.DfaOverflow => return @as(?usize, 0),
             else => return e,
         };
+        var start_row: usize = @as(usize, @intCast(start_s)) * self.stride;
         var ls: usize = 0;
         while (true) {
             const le = std.mem.indexOfScalarPos(u8, input, ls, '\n') orelse input.len;
-            const matched = self.lineMatchesAnchored(input, ls, le, start_s) catch |e| switch (e) {
-                error.DfaOverflow => return @as(?usize, ls),
+            const matched = self.lineMatchesAnchored(input, ls, le, start_row) catch |e| switch (e) {
+                error.DfaOverflow => blk: {
+                    if (self.resets < MAX_RESETS) {
+                        self.reset();
+                        self.resets += 1;
+                        start_s = self.getStart(flags0) catch |e2| switch (e2) {
+                            error.DfaOverflow => return @as(?usize, ls),
+                            else => return e2,
+                        };
+                        start_row = @as(usize, @intCast(start_s)) * self.stride;
+                        break :blk self.lineMatchesAnchored(input, ls, le, start_row) catch |e2| switch (e2) {
+                            error.DfaOverflow => return @as(?usize, ls),
+                            else => return e2,
+                        };
+                    }
+                    return @as(?usize, ls);
+                },
                 else => return e,
             };
             if (matched) try emit(ctx, ls, le);
@@ -986,3 +1339,51 @@ pub const LazyDfa = struct {
         return null;
     }
 };
+
+test "LazyDfa byte equivalence classes, SIMD accel, and cache reset" {
+    const parser = @import("parser.zig");
+    const allocator = std.testing.allocator;
+
+    // `\w+` collapses 256 bytes into just 2 equivalence classes!
+    {
+        var p = try parser.Parser.init(allocator, "[a-zA-Z0-9_]+");
+        var tree = try p.parse();
+        defer tree.deinit();
+        var comp = compiler.Compiler.initWithFlags(allocator, .{ .bytes = true });
+        defer comp.deinit();
+        const nfa = try comp.compile(&tree);
+
+        var d = try LazyDfa.initSearch(allocator, nfa, .{ .bytes = true });
+        defer d.deinit();
+        try std.testing.expectEqual(@as(usize, 2), d.class_count);
+        try std.testing.expectEqual(@as(usize, 2), d.stride);
+        try std.testing.expect(try d.anyMatch("!!!hello!!!"));
+        try std.testing.expect(!try d.anyMatch("!!!---!!!"));
+
+        // Reset retains functionality cleanly.
+        d.reset();
+        try std.testing.expectEqual(@as(usize, 0), d.stateCount());
+        try std.testing.expect(try d.anyMatch("abc"));
+    }
+
+    // 2-exit-byte SIMD acceleration in anyMatch (`foo|bar` on long non-matching prefix).
+    {
+        var p = try parser.Parser.init(allocator, "foo|bar");
+        var tree = try p.parse();
+        defer tree.deinit();
+        var comp = compiler.Compiler.initWithFlags(allocator, .{ .bytes = true });
+        defer comp.deinit();
+        const nfa = try comp.compile(&tree);
+
+        var d = try LazyDfa.initSearch(allocator, nfa, .{ .bytes = true });
+        defer d.deinit();
+        var hay: [253]u8 = @splat('x');
+        @memcpy(hay[200..203], "bar");
+        try std.testing.expect(try d.anyMatch(&hay));
+        const no_match: [200]u8 = @splat('x');
+        try std.testing.expect(!try d.anyMatch(&no_match));
+        // Start state should have been promoted to SIMD exit-byte accel (kind == 2, n == 2: 'f', 'b').
+        try std.testing.expectEqual(@as(u8, 2), d.accel.items[0].kind);
+        try std.testing.expectEqual(@as(u8, 2), d.accel.items[0].n);
+    }
+}
