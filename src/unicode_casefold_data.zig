@@ -768,6 +768,8 @@ pub const fold_specials = [_]FoldSpecial{
 };
 
 pub fn fold(cp: u21) u21 {
+    if (cp < 128) return if (cp >= 'A' and cp <= 'Z') cp + 32 else cp;
+
     var special_lo: usize = 0;
     var special_hi: usize = fold_specials.len;
     while (special_lo < special_hi) {
@@ -797,4 +799,73 @@ pub fn fold(cp: u21) u21 {
         }
     }
     return cp;
+}
+
+/// Return all code points in the Unicode simple case-folding equivalence class
+/// containing `cp` (at most 4 code points in Unicode).
+pub fn simpleFoldClass(cp: u21, out: *[4]u21) []const u21 {
+    // O(1) fast path for ASCII.
+    if (cp < 128) {
+        if ((cp >= 'a' and cp <= 'z') or (cp >= 'A' and cp <= 'Z')) {
+            const lower: u21 = if (cp <= 'Z') cp + 32 else cp;
+            const upper: u21 = lower - 32;
+            out[0] = lower;
+            out[1] = upper;
+            if (lower == 'k') {
+                out[2] = 0x212A; // Kelvin sign
+                return out[0..3];
+            }
+            if (lower == 's') {
+                out[2] = 0x017F; // Latin small letter long s
+                return out[0..3];
+            }
+            return out[0..2];
+        }
+        out[0] = cp;
+        return out[0..1];
+    }
+
+    const key = fold(cp);
+    var len: usize = 0;
+    out[len] = key;
+    len += 1;
+    if (cp != key) {
+        out[len] = cp;
+        len += 1;
+    }
+
+    for (fold_specials) |entry| {
+        if (entry.folded == key) {
+            var exists = false;
+            for (out[0..len]) |x| if (x == entry.cp) {
+                exists = true;
+                break;
+            };
+            if (!exists and len < out.len) {
+                out[len] = entry.cp;
+                len += 1;
+            }
+        }
+    }
+
+    const key_i32: i32 = @intCast(key);
+    for (fold_ranges) |range| {
+        const orig = key_i32 - range.delta;
+        if (orig >= @as(i32, @intCast(range.start)) and orig <= @as(i32, @intCast(range.end))) {
+            const cand: u21 = @intCast(orig);
+            if (fold(cand) == key) {
+                var exists = false;
+                for (out[0..len]) |x| if (x == cand) {
+                    exists = true;
+                    break;
+                };
+                if (!exists and len < out.len) {
+                    out[len] = cand;
+                    len += 1;
+                }
+            }
+        }
+    }
+
+    return out[0..len];
 }

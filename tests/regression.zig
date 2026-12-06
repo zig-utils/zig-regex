@@ -2273,3 +2273,58 @@ test "regression: compiler caps NFA state blowup, /v matches astral dot, and fac
         }
     }
 }
+
+test "regression: ClassSet case-folding ranges, legacy Cyrillic, properties, and /v negated/string ops" {
+    const allocator = std.testing.allocator;
+    const Flags = @import("regex").common.CompileFlags;
+    // /[@-Z]/iu must NOT falsely match punctuation in 0x5B..0x60.
+    {
+        var re = try Regex.compileWithFlags(allocator, "^[@-Z]$", Flags{ .unicode = true, .case_insensitive = true });
+        defer re.deinit();
+        try std.testing.expect(try re.isMatch("@"));
+        try std.testing.expect(try re.isMatch("a"));
+        try std.testing.expect(try re.isMatch("z"));
+        try std.testing.expect(!try re.isMatch("["));
+        try std.testing.expect(!try re.isMatch("_"));
+        try std.testing.expect(!try re.isMatch("`"));
+    }
+    // /[À-á]/iu must match 'ä' (fold of 'Ä' = U+00C4 in range) and /[A-a]/iu must match Kelvin U+212A.
+    {
+        var re = try Regex.compileWithFlags(allocator, "^[À-á]$", Flags{ .unicode = true, .case_insensitive = true });
+        defer re.deinit();
+        try std.testing.expect(try re.isMatch("ä"));
+    }
+    {
+        var re = try Regex.compileWithFlags(allocator, "^[A-a]$", Flags{ .unicode = true, .case_insensitive = true });
+        defer re.deinit();
+        try std.testing.expect(try re.isMatch("\u{212A}"));
+    }
+    // Legacy case folding covers Cyrillic /[а-я]/i.
+    {
+        var re = try Regex.compileWithFlags(allocator, "^[а-я]$", Flags{ .case_insensitive = true });
+        defer re.deinit();
+        try std.testing.expect(try re.isMatch("А"));
+    }
+    // /[\p{Ll}]/iu matches 'A' and 'É'.
+    {
+        var re = try Regex.compileWithFlags(allocator, "^[\\p{Ll}]$", Flags{ .unicode = true, .case_insensitive = true });
+        defer re.deinit();
+        try std.testing.expect(try re.isMatch("A"));
+        try std.testing.expect(try re.isMatch("É"));
+    }
+    // /v negated difference [^[a-z]--[a]] matches '1', and string difference [\q{ab|a}--\q{ab}] matches 'a'.
+    {
+        var re = try Regex.compileWithFlags(allocator, "^[^[a-z]--[a]]$", Flags{ .unicode_sets = true });
+        defer re.deinit();
+        try std.testing.expect(try re.isMatch("1"));
+        try std.testing.expect(try re.isMatch("a"));
+        try std.testing.expect(!try re.isMatch("b"));
+    }
+    {
+        var re = try Regex.compileWithFlags(allocator, "[\\q{ab|a}--\\q{ab}]", Flags{ .unicode_sets = true });
+        defer re.deinit();
+        var m = (try re.find("ab")) orelse return error.TestExpectedMatch;
+        defer m.deinit(allocator);
+        try std.testing.expectEqualStrings("a", m.slice);
+    }
+}

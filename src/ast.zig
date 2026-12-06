@@ -168,7 +168,7 @@ pub const Node = struct {
         }
 
         pub fn matchLongestMode(self: *const ClassSet, input: []const u8, start: usize, fold_mode: CaseFoldMode) ?usize {
-            if (self.op == .union_ and self.negated) {
+            if (self.negated) {
                 if (start >= input.len) return null;
                 const dec = decodeClassCodePoint(input, start) orelse return null;
                 if (!self.matchesMode(dec.codepoint, fold_mode)) return null;
@@ -176,9 +176,14 @@ pub const Node = struct {
             }
             if (self.op != .union_) {
                 if (self.items.len == 0) return null;
-                const end = itemMatchLongest(self.items[0], input, start, fold_mode) orelse return null;
-                if (!self.containsMatch(input, start, end, fold_mode)) return null;
-                return end;
+                var ends_buf: [64]usize = undefined;
+                const ends = collectItemMatchEndsBounded(self.items[0], input, start, fold_mode, &ends_buf);
+                var best: ?usize = null;
+                for (ends) |end| {
+                    if (best != null and end <= best.?) continue;
+                    if (self.containsMatch(input, start, end, fold_mode)) best = end;
+                }
+                return best;
             }
             var best: ?usize = null;
             for (self.items) |it| {
@@ -188,6 +193,109 @@ pub const Node = struct {
                 }
             }
             return best;
+        }
+
+        /// Collect all distinct match end positions for `self` at `input[start..]`,
+        /// sorted longest-first (for `/v` string backtracking).
+        pub fn collectMatchEndsMode(
+            self: *const ClassSet,
+            allocator: std.mem.Allocator,
+            input: []const u8,
+            start: usize,
+            fold_mode: CaseFoldMode,
+            out: *std.ArrayList(usize),
+        ) !void {
+            if (self.negated) {
+                if (self.matchLongestMode(input, start, fold_mode)) |end| {
+                    try out.append(allocator, end);
+                }
+                return;
+            }
+            var raw: std.ArrayList(usize) = .empty;
+            defer raw.deinit(allocator);
+            if (self.op == .union_) {
+                for (self.items) |it| {
+                    try collectItemMatchEnds(it, allocator, input, start, fold_mode, &raw);
+                }
+            } else {
+                if (self.items.len == 0) return;
+                var candidates: std.ArrayList(usize) = .empty;
+                defer candidates.deinit(allocator);
+                try collectItemMatchEnds(self.items[0], allocator, input, start, fold_mode, &candidates);
+                for (candidates.items) |end| {
+                    if (self.containsMatch(input, start, end, fold_mode)) {
+                        try raw.append(allocator, end);
+                    }
+                }
+            }
+            if (raw.items.len == 0) return;
+            // Sort descending and deduplicate.
+            std.sort.pdq(usize, raw.items, {}, std.sort.desc(usize));
+            var prev: ?usize = null;
+            for (raw.items) |end| {
+                if (prev != null and prev.? == end) continue;
+                try out.append(allocator, end);
+                prev = end;
+            }
+        }
+
+        /// Whether this class set can match the empty string (e.g. `/v` `[\q{}]`).
+        pub fn canMatchEmpty(self: *const ClassSet) bool {
+            if (self.negated) return false;
+            return switch (self.op) {
+                .union_ => blk: {
+                    for (self.items) |it| {
+                        const hit = switch (it) {
+                            .string => |s| s.len == 0,
+                            .nested => |n| n.canMatchEmpty(),
+                            .range, .property => false,
+                        };
+                        if (hit) break :blk true;
+                    }
+                    break :blk false;
+                },
+                .intersection => blk: {
+                    if (self.items.len == 0) break :blk false;
+                    for (self.items) |it| {
+                        const hit = switch (it) {
+                            .string => |s| s.len == 0,
+                            .nested => |n| n.canMatchEmpty(),
+                            .range, .property => false,
+                        };
+                        if (!hit) break :blk false;
+                    }
+                    break :blk true;
+                },
+                .difference => blk: {
+                    if (self.items.len == 0) break :blk false;
+                    const first = switch (self.items[0]) {
+                        .string => |s| s.len == 0,
+                        .nested => |n| n.canMatchEmpty(),
+                        .range, .property => false,
+                    };
+                    if (!first) break :blk false;
+                    for (self.items[1..]) |it| {
+                        const hit = switch (it) {
+                            .string => |s| s.len == 0,
+                            .nested => |n| n.canMatchEmpty(),
+                            .range, .property => false,
+                        };
+                        if (hit) break :blk false;
+                    }
+                    break :blk true;
+                },
+            };
+        }
+
+        /// Whether this class set contains any `\q{...}` string item (possibly nested).
+        pub fn hasStrings(self: *const ClassSet) bool {
+            if (self.negated) return false;
+            for (self.items) |it| switch (it) {
+                .string => return true,
+                .nested => |n| if (n.hasStrings()) return true,
+                .range, .property => {},
+            };
+            return false;
         }
 
         pub fn matches(self: *const ClassSet, cp: u21, ignore_case: bool) bool {
@@ -214,7 +322,7 @@ pub const Node = struct {
             return r != self.negated;
         }
 
-        fn containsMatch(self: *const ClassSet, input: []const u8, start: usize, end: usize, fold_mode: CaseFoldMode) bool {
+        pub fn containsMatch(self: *const ClassSet, input: []const u8, start: usize, end: usize, fold_mode: CaseFoldMode) bool {
             const r = switch (self.op) {
                 .union_ => blk: {
                     for (self.items) |it| if (itemContainsMatch(it, input, start, end, fold_mode)) break :blk true;
@@ -234,6 +342,89 @@ pub const Node = struct {
             return r != self.negated;
         }
     };
+
+    fn collectItemMatchEndsBounded(
+        it: ClassItem,
+        input: []const u8,
+        start: usize,
+        fold_mode: ClassSet.CaseFoldMode,
+        buf: *[64]usize,
+    ) []const usize {
+        var len: usize = 0;
+        collectItemMatchEndsInto(it, input, start, fold_mode, buf, &len);
+        return buf[0..len];
+    }
+
+    fn collectItemMatchEndsInto(
+        it: ClassItem,
+        input: []const u8,
+        start: usize,
+        fold_mode: ClassSet.CaseFoldMode,
+        buf: *[64]usize,
+        len: *usize,
+    ) void {
+        switch (it) {
+            .string => |s| if (matchStringItem(input, start, s, fold_mode)) |end| {
+                if (len.* < buf.len) {
+                    buf[len.*] = end;
+                    len.* += 1;
+                }
+            },
+            .nested => |n| {
+                if (n.negated) {
+                    if (n.matchLongestMode(input, start, fold_mode)) |end| {
+                        if (len.* < buf.len) {
+                            buf[len.*] = end;
+                            len.* += 1;
+                        }
+                    }
+                } else if (n.op == .union_) {
+                    for (n.items) |sub| collectItemMatchEndsInto(sub, input, start, fold_mode, buf, len);
+                } else if (n.items.len > 0) {
+                    var sub_buf: [64]usize = undefined;
+                    var sub_len: usize = 0;
+                    collectItemMatchEndsInto(n.items[0], input, start, fold_mode, &sub_buf, &sub_len);
+                    for (sub_buf[0..sub_len]) |end| {
+                        if (n.containsMatch(input, start, end, fold_mode) and len.* < buf.len) {
+                            buf[len.*] = end;
+                            len.* += 1;
+                        }
+                    }
+                }
+            },
+            .range, .property => {
+                if (start >= input.len) return;
+                const dec = decodeClassCodePoint(input, start) orelse return;
+                if (itemMatches(it, dec.codepoint, fold_mode) and len.* < buf.len) {
+                    buf[len.*] = start + dec.len;
+                    len.* += 1;
+                }
+            },
+        }
+    }
+
+    fn collectItemMatchEnds(
+        it: ClassItem,
+        allocator: std.mem.Allocator,
+        input: []const u8,
+        start: usize,
+        fold_mode: ClassSet.CaseFoldMode,
+        out: *std.ArrayList(usize),
+    ) !void {
+        switch (it) {
+            .string => |s| if (matchStringItem(input, start, s, fold_mode)) |end| {
+                try out.append(allocator, end);
+            },
+            .nested => |n| try n.collectMatchEndsMode(allocator, input, start, fold_mode, out),
+            .range, .property => {
+                if (start >= input.len) return;
+                const dec = decodeClassCodePoint(input, start) orelse return;
+                if (itemMatches(it, dec.codepoint, fold_mode)) {
+                    try out.append(allocator, start + dec.len);
+                }
+            },
+        }
+    }
 
     fn itemMatchLongest(it: ClassItem, input: []const u8, start: usize, fold_mode: ClassSet.CaseFoldMode) ?usize {
         return switch (it) {
@@ -283,28 +474,55 @@ pub const Node = struct {
         return .{ .codepoint = first.codepoint, .len = first.len };
     }
 
+    pub fn foldEquivalenceClass(cp: u21, mode: ClassSet.CaseFoldMode, out: *[4]u21) []const u21 {
+        if (mode == .none) {
+            out[0] = cp;
+            return out[0..1];
+        }
+        var raw_buf: [4]u21 = undefined;
+        const raw = casefold_data.simpleFoldClass(cp, &raw_buf);
+        if (mode == .unicode) {
+            for (raw, 0..) |c, idx| out[idx] = c;
+            return out[0..raw.len];
+        }
+        // `.legacy`: keep only members that share the same ECMA-262 legacy
+        // Canonicalize key as `cp`.
+        const key = canonicalizeKey(cp, .legacy);
+        var len: usize = 0;
+        for (raw) |c| {
+            if (canonicalizeKey(c, .legacy) == key) {
+                out[len] = c;
+                len += 1;
+            }
+        }
+        if (len == 0) {
+            out[0] = cp;
+            return out[0..1];
+        }
+        return out[0..len];
+    }
+
     fn itemMatches(it: ClassItem, cp: u21, fold_mode: ClassSet.CaseFoldMode) bool {
         const u = @import("unicode.zig");
         switch (it) {
             .range => |r| {
                 if (cp >= r.lo and cp <= r.hi) return true;
                 if (fold_mode != .none) {
-                    const folded = canonicalCaseFold(cp, fold_mode);
-                    if (folded >= r.lo and folded <= r.hi) return true;
-                    const folded_lo = canonicalCaseFold(r.lo, fold_mode);
-                    const folded_hi = canonicalCaseFold(r.hi, fold_mode);
-                    if (folded_lo <= folded_hi and folded >= folded_lo and folded <= folded_hi) return true;
-                    if (cp >= 'A' and cp <= 'Z') {
-                        const l = cp + 32;
-                        if (l >= r.lo and l <= r.hi) return true;
-                    } else if (cp >= 'a' and cp <= 'z') {
-                        const up = cp - 32;
-                        if (up >= r.lo and up <= r.hi) return true;
+                    var eq_buf: [4]u21 = undefined;
+                    for (foldEquivalenceClass(cp, fold_mode, &eq_buf)) |cand| {
+                        if (cand >= r.lo and cand <= r.hi) return true;
                     }
                 }
                 return false;
             },
-            .property => |p| return u.matchesSpec(cp, p.spec) != p.negated,
+            .property => |p| {
+                if (fold_mode == .none) return u.matchesSpec(cp, p.spec) != p.negated;
+                var eq_buf: [4]u21 = undefined;
+                for (foldEquivalenceClass(cp, fold_mode, &eq_buf)) |cand| {
+                    if (u.matchesSpec(cand, p.spec) != p.negated) return true;
+                }
+                return false;
+            },
             .nested => |n| return n.matchesMode(cp, fold_mode),
             // A single-code-point string contributes that code point to membership.
             .string => |s| return s.len == 1 and (s[0] == cp or (fold_mode != .none and canonicalCaseFold(s[0], fold_mode) == canonicalCaseFold(cp, fold_mode))),
@@ -312,38 +530,7 @@ pub const Node = struct {
     }
 
     fn canonicalCaseFold(cp: u21, mode: ClassSet.CaseFoldMode) u21 {
-        return switch (mode) {
-            .none => cp,
-            .legacy => legacyCaseFold(cp),
-            .unicode => simpleCaseFold(cp),
-        };
-    }
-
-    fn legacyCaseFold(cp: u21) u21 {
-        if (cp >= 'A' and cp <= 'Z') return cp + 32;
-        if (cp >= 0x00C0 and cp <= 0x00D6) return cp + 0x20;
-        if (cp >= 0x00D8 and cp <= 0x00DE) return cp + 0x20;
-        if (cp >= 0x0391 and cp <= 0x03A1) return cp + 0x20;
-        if (cp >= 0x03A3 and cp <= 0x03AB) return cp + 0x20;
-        return switch (cp) {
-            0x00B5, 0x039C, 0x03BC => 0x03BC,
-            0x0178, 0x00FF => 0x00FF,
-            0x0345, 0x0399, 0x03B9, 0x1FBE => 0x03B9,
-            0x03C2, 0x03A3, 0x03C3 => 0x03C3,
-            0x03D0, 0x0392, 0x03B2 => 0x03B2,
-            0x03D1, 0x0398, 0x03B8 => 0x03B8,
-            0x03D5, 0x03A6, 0x03C6 => 0x03C6,
-            0x03D6, 0x03A0, 0x03C0 => 0x03C0,
-            0x03F0, 0x039A, 0x03BA => 0x03BA,
-            0x03F1, 0x03A1, 0x03C1 => 0x03C1,
-            0x03F5, 0x0395, 0x03B5 => 0x03B5,
-            0x1E9B, 0x1E60, 0x1E61 => 0x1E61,
-            else => cp,
-        };
-    }
-
-    fn simpleCaseFold(cp: u21) u21 {
-        return casefold_data.fold(cp);
+        return canonicalizeKey(cp, mode);
     }
 
     /// An equality key for ECMA-262 Canonicalize (22.2.2.7.3): two characters
@@ -401,11 +588,10 @@ pub const Node = struct {
     /// Match a `\q{...}` string (a sequence of code points) at `input[start..]`,
     /// returning the end byte position or null.
     fn matchStringItem(input: []const u8, start: usize, s: []const u21, fold_mode: ClassSet.CaseFoldMode) ?usize {
-        const u = @import("unicode.zig");
         var pos = start;
         for (s) |scp| {
             if (pos >= input.len) return null;
-            const dec = u.decodeUtf8Lenient(input[pos..]) orelse return null;
+            const dec = decodeClassCodePoint(input, pos) orelse return null;
             if (dec.codepoint != scp and !(fold_mode != .none and canonicalCaseFold(dec.codepoint, fold_mode) == canonicalCaseFold(scp, fold_mode))) return null;
             pos += dec.len;
         }
