@@ -340,11 +340,11 @@ pub const UnicodeProperty = enum {
             .{ "Mc", .Mc },                             .{ "Enclosing_Mark", .Enclosing_Mark },
             .{ "Me", .Me },                             .{ "Number", .Number },
             .{ "N", .N },                               .{ "Decimal_Number", .Decimal_Number },
-            .{ "Nd", .Nd },
+            .{ "Nd", .Nd },                             .{ "digit", .Decimal_Number },
             .{ "Letter_Number", .Letter_Number },       .{ "Nl", .Nl },
             .{ "Other_Number", .Other_Number },         .{ "No", .No },
             .{ "Punctuation", .Punctuation },           .{ "P", .P },
-            .{ "Connector_Punctuation", .Connector_Punctuation },
+            .{ "punct", .Punctuation },                 .{ "Connector_Punctuation", .Connector_Punctuation },
             .{ "Pc", .Pc },                             .{ "Dash_Punctuation", .Dash_Punctuation },
             .{ "Pd", .Pd },                             .{ "Open_Punctuation", .Open_Punctuation },
             .{ "Ps", .Ps },                             .{ "Close_Punctuation", .Close_Punctuation },
@@ -362,7 +362,7 @@ pub const UnicodeProperty = enum {
             .{ "Zl", .Zl },                             .{ "Paragraph_Separator", .Paragraph_Separator },
             .{ "Zp", .Zp },                             .{ "Other", .Other },
             .{ "C", .C },                               .{ "Control", .Control },
-            .{ "Cc", .Cc },
+            .{ "Cc", .Cc },                             .{ "cntrl", .Cc },
             .{ "Format", .Format },                     .{ "Cf", .Cf },
             .{ "Surrogate", .Surrogate },               .{ "Cs", .Cs },
             .{ "Private_Use", .Private_Use },           .{ "Co", .Co },
@@ -534,10 +534,6 @@ fn unicodePropertyFromString(name: []const u8) ?UnicodeProperty {
 
 fn unicodePropertyFromStringLoose(name: []const u8) ?UnicodeProperty {
     if (unicodePropertyFromString(name)) |p| return p;
-    // Non-strict POSIX shorthand aliases (disallowed in strict ECMAScript /u).
-    if (looseEquals(name, "digit")) return .Decimal_Number;
-    if (looseEquals(name, "punct")) return .Punctuation;
-    if (looseEquals(name, "cntrl")) return .Cc;
     const info = @typeInfo(UnicodeProperty).@"enum";
     if (@hasField(@TypeOf(info), "field_names")) {
         inline for (info.field_names) |field_name| {
@@ -1318,12 +1314,9 @@ test "unicode: resolveProperty loose canonical LHS and strict POSIX rejection" {
     try std.testing.expect(resolveProperty("SC", "Latin", false) != null);
     try std.testing.expect(resolveProperty("SCX", "Latin", false) != null);
 
-    // Strict mode rejects loose values and non-Unicode POSIX aliases.
+    // Strict mode rejects loose values, while keeping official PropertyValueAliases.txt gc aliases.
     try std.testing.expect(resolveProperty("gc", "letter", true) == null);
-    try std.testing.expect(resolveProperty(null, "digit", true) == null);
-    try std.testing.expect(resolveProperty(null, "punct", true) == null);
-    try std.testing.expect(resolveProperty(null, "cntrl", true) == null);
-    try std.testing.expect(resolveProperty(null, "digit", false) != null);
-    try std.testing.expect(resolveProperty(null, "punct", false) != null);
-    try std.testing.expect(resolveProperty(null, "cntrl", false) != null);
+    try std.testing.expect(resolveProperty("gc", "digit", true) != null);
+    try std.testing.expect(resolveProperty("gc", "punct", true) != null);
+    try std.testing.expect(resolveProperty("gc", "cntrl", true) != null);
 }
