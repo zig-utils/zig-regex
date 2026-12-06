@@ -500,67 +500,63 @@ pub const Compiler = struct {
         return Fragment{ .start = start.?, .accept = previous_accept };
     }
 
-    /// Compile an alternation by walking its spine.
-    ///
-    /// Unlike a concatenation, each `|` node contributes its own start/accept
-    /// pair and clears the capture groups of the branch it skips, so the shape
-    /// of the tree is observable. This evaluates the same tree bottom-up with an
-    /// explicit stack -- identical states, transitions and branch order -- so a
-    /// 15,000-branch alternation compiles in one native frame instead of one per
-    /// branch (#23).
+    /// Compile an alternation by flattening its entire spine into a single
+    /// start/accept pair with N outgoing branch transitions in exact source
+    /// order. Eliminates O(N) intermediate states/epsilon chains and reduces
+    /// capture-clear collection from O(N^2) AST walks to O(N).
     fn compileAlternation(self: *Compiler, alt: ast.Node.Alternation) !Fragment {
-        const Frame = struct { alt: ast.Node.Alternation, left: ?Fragment = null };
-        var pending: std.ArrayList(Frame) = .empty;
-        defer pending.deinit(self.allocator);
-        try pending.append(self.allocator, .{ .alt = alt });
-
-        // Carries a finished child fragment back to the frame that asked for it.
-        var completed: ?Fragment = null;
-        while (pending.items.len > 0) {
-            const frame = &pending.items[pending.items.len - 1];
-            if (frame.left == null) {
-                if (completed) |child| {
-                    frame.left = child;
-                    completed = null;
-                } else if (frame.alt.left.node_type == .alternation) {
-                    try pending.append(self.allocator, .{ .alt = frame.alt.left.data.alternation });
-                } else {
-                    frame.left = try self.compileNode(frame.alt.left);
-                }
-                continue;
+        var branches: std.ArrayList(*ast.Node) = .empty;
+        defer branches.deinit(self.allocator);
+        var stack: std.ArrayList(*ast.Node) = .empty;
+        defer stack.deinit(self.allocator);
+        try stack.append(self.allocator, alt.right);
+        try stack.append(self.allocator, alt.left);
+        while (stack.pop()) |n| {
+            if (n.node_type == .alternation) {
+                try stack.append(self.allocator, n.data.alternation.right);
+                try stack.append(self.allocator, n.data.alternation.left);
+            } else {
+                try branches.append(self.allocator, n);
             }
-            const right_frag = if (completed) |child| blk: {
-                completed = null;
-                break :blk child;
-            } else if (frame.alt.right.node_type == .alternation) {
-                try pending.append(self.allocator, .{ .alt = frame.alt.right.data.alternation });
-                continue;
-            } else try self.compileNode(frame.alt.right);
-            const finished = try self.joinAlternation(frame.alt, frame.left.?, right_frag);
-            _ = pending.pop();
-            completed = finished;
         }
-        return completed.?;
-    }
 
-    /// Join two compiled branches the way the pairwise recursion did: a fresh
-    /// start and accept, the left branch preferred, and each branch clearing the
-    /// captures of the one it skips.
-    fn joinAlternation(self: *Compiler, alt: ast.Node.Alternation, left_frag: Fragment, right_frag: Fragment) !Fragment {
         const start = try self.nfa.addState();
         const accept = try self.nfa.addState();
 
-        // Start state has epsilon transitions to both branches
-        const start_state = self.nfa.getState(start);
-        try self.addBranchTransition(start_state, left_frag.start, alt.right);
-        try self.addBranchTransition(start_state, right_frag.start, alt.left);
+        var all_caps: std.ArrayList(usize) = .empty;
+        defer all_caps.deinit(self.allocator);
+        var branch_cap_ends: std.ArrayList(usize) = .empty;
+        defer branch_cap_ends.deinit(self.allocator);
 
-        // Both branch accepts transition to final accept
-        const left_accept = self.nfa.getState(left_frag.accept);
-        try left_accept.addTransition(Transition.epsilon(accept));
+        if (self.has_captures) {
+            try branch_cap_ends.ensureTotalCapacity(self.allocator, branches.items.len);
+            for (branches.items) |branch| {
+                try self.collectCaptureIndices(branch, &all_caps);
+                branch_cap_ends.appendAssumeCapacity(all_caps.items.len);
+            }
+        }
 
-        const right_accept = self.nfa.getState(right_frag.accept);
-        try right_accept.addTransition(Transition.epsilon(accept));
+        var prev_end: usize = 0;
+        for (branches.items, 0..) |branch, i| {
+            const frag = try self.compileNode(branch);
+            const start_state = self.nfa.getState(start);
+            if (all_caps.items.len > 0) {
+                const cur_end = branch_cap_ends.items[i];
+                const skipped_len = all_caps.items.len - (cur_end - prev_end);
+                if (skipped_len > 0) {
+                    const skipped = try self.nfa.allocator.alloc(usize, skipped_len);
+                    @memcpy(skipped[0..prev_end], all_caps.items[0..prev_end]);
+                    @memcpy(skipped[prev_end..], all_caps.items[cur_end..]);
+                    try start_state.addTransition(Transition.epsilonClearing(frag.start, skipped));
+                } else {
+                    try start_state.addTransition(Transition.epsilon(frag.start));
+                }
+                prev_end = cur_end;
+            } else {
+                try start_state.addTransition(Transition.epsilon(frag.start));
+            }
+            try self.nfa.getState(frag.accept).addTransition(Transition.epsilon(accept));
+        }
 
         return Fragment{ .start = start, .accept = accept };
     }
@@ -655,14 +651,7 @@ pub const Compiler = struct {
         }
 
         const child_frag = try self.compileNode(child);
-
-        const start = try self.nfa.addState();
         const accept = try self.nfa.addState();
-
-        // Start goes to child (at least one match required)
-        const start_state = self.nfa.getState(start);
-        try start_state.addTransition(Transition.epsilon(child_frag.start));
-
         const child_accept = self.nfa.getState(child_frag.accept);
 
         if (self.flags.ecmascript) {
@@ -676,7 +665,7 @@ pub const Compiler = struct {
                 try child_accept.addTransition(Transition.epsilon(accept));
                 try self.addIterationTransition(child_accept, child_frag.start, child, loop);
             }
-            return Fragment{ .start = start, .accept = accept };
+            return Fragment{ .start = child_frag.start, .accept = accept };
         }
 
         if (greedy) {
@@ -689,7 +678,7 @@ pub const Compiler = struct {
             try child_accept.addTransition(Transition.epsilon(child_frag.start));
         }
 
-        return Fragment{ .start = start, .accept = accept };
+        return Fragment{ .start = child_frag.start, .accept = accept };
     }
 
     /// Compile optional (?) or lazy optional (??)

@@ -1985,7 +1985,17 @@ pub const Regex = struct {
             for (literal) |byte| if (!std.ascii.isAscii(byte)) break :blk null;
             break :blk literal;
         };
-        const result = engine.findFromWithPrefix(input, start, prefix);
+        const fb_ok = prefix == null and self.opt_info.first_bytes != null and blk: {
+            if (!self.flags.case_insensitive or self.flags.bytes) break :blk true;
+            for (self.pattern) |b| if (b >= 0x80) break :blk false;
+            break :blk true;
+        };
+        const fb: ?*const [256]bool = if (fb_ok) &self.opt_info.first_bytes.? else null;
+        const single: ?u8 = if (fb_ok) blk: {
+            const b = self.opt_info.first_byte_single orelse break :blk null;
+            break :blk if (b < 0x80) b else null;
+        } else null;
+        const result = engine.findFromWithPrefilter(input, start, prefix, fb, single);
         if (engine.match_error) |err| return err;
         if (engine.step_count > engine.max_steps) return error.Timeout;
         return result;

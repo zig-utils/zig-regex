@@ -68,6 +68,8 @@ pub const BacktrackEngine = struct {
     /// Whether the last search was answered by the attempt with the loop
     /// memo, which ran on half the step budget (see `findFromWithPrefix`).
     answered_with_memo: bool = false,
+    /// Reusable top-level continuation scratch hoisted across positions in `findOnce`.
+    cont_scratch: ?*ContScratch = null,
     /// Every step the last search took, over both its attempts when it ran
     /// two (`step_count` holds only the last attempt's).
     steps_taken: usize = 0,
@@ -183,28 +185,32 @@ pub const BacktrackEngine = struct {
     /// start of every match. It borrows the caller's immutable analysis. ASCII
     /// candidate positions also preserve Unicode code-point search boundaries.
     pub fn findFromWithPrefix(self: *BacktrackEngine, input: []const u8, start: usize, prefix: ?[]const u8) ?BacktrackMatch {
-        // A search with the loop memo gets half the step budget. If it outgrows
-        // the memo's tables or that half (a long input over a loop with an
-        // ambiguous body, or a loop over a large alternation, where each state
-        // costs many steps), it runs again without the memo, as the engine did
-        // before the memo, with the whole budget: its cost stays within 0.5.2's
-        // plus half a budget, at 0.5.2's accuracy. `Regex.searchSteps` reports
-        // the attempt that answered.
+        return self.findFromWithPrefilter(input, start, prefix, null, null);
+    }
+
+    pub fn findFromWithPrefilter(
+        self: *BacktrackEngine,
+        input: []const u8,
+        start: usize,
+        prefix: ?[]const u8,
+        first_bytes: ?*const [256]bool,
+        first_byte_single: ?u8,
+    ) ?BacktrackMatch {
         self.answered_with_memo = false;
         if (!self.memoApplies()) {
-            const found = self.findOnce(input, start, prefix, false);
+            const found = self.findOnce(input, start, prefix, first_bytes, first_byte_single, false);
             self.steps_taken = self.step_count;
             return found;
         }
         const budget = self.max_steps;
         self.max_steps = budget / 2;
-        const found = self.findOnce(input, start, prefix, true);
+        const found = self.findOnce(input, start, prefix, first_bytes, first_byte_single, true);
         self.max_steps = budget;
         const first_attempt = self.step_count;
         const outgrown = found == null and (self.step_count > budget / 2 or
             (if (self.match_error) |err| err == error.MemoExhausted or err == error.Timeout else false));
         if (outgrown) {
-            const rerun = self.findOnce(input, start, prefix, false);
+            const rerun = self.findOnce(input, start, prefix, first_bytes, first_byte_single, false);
             self.steps_taken = first_attempt + self.step_count;
             return rerun;
         }
@@ -284,44 +290,39 @@ pub const BacktrackEngine = struct {
 
     /// One search; `allow_memo` false runs it without the loop memo and the
     /// pieces that need it (see `SearchMemo`), as 0.5.2 did.
-    fn findOnce(self: *BacktrackEngine, input: []const u8, start: usize, prefix: ?[]const u8, allow_memo: bool) ?BacktrackMatch {
+    fn findOnce(
+        self: *BacktrackEngine,
+        input: []const u8,
+        start: usize,
+        prefix: ?[]const u8,
+        first_bytes: ?*const [256]bool,
+        first_byte_single: ?u8,
+        allow_memo: bool,
+    ) ?BacktrackMatch {
         self.input = input;
 
         const codepoint_search = self.flags.unicode or self.flags.unicode_sets or containsCodepointAtom(self.ast_root);
         if (start > input.len) return null;
         var pos: usize = start;
-        // One ReDoS step budget for the whole search, NOT per start position.
-        // Resetting it each position let total backtracking reach
-        // O(input.len * max_steps): on a large input that never matches, every
-        // one of millions of start positions could burn the full per-position
-        // budget, an effective (Zig-level, uninterruptible) infinite loop. With a
-        // single budget, once it is spent matchNode fail-fasts at every remaining
-        // position, so the search terminates.
         self.step_count = 0;
         self.match_error = null;
-        // Atomic groups need the continuation matcher, whose choice stack an
-        // atomic group can cut.
-        // Loops over a body with choices are not a reason to take the whole
-        // pattern there: the matchNode engine hands just the parts that need
-        // it to the continuation matcher (see `continuationFirst`).
         const use_memo = self.memoApplies();
         const capture_continuations = (self.flags.ecmascript and
             (self.hasBackreference(self.ast_root) or self.hasLazyQuantifier(self.ast_root))) or
             (!self.flags.ecmascript and (!use_memo or allow_memo) and self.hasBackreference(self.ast_root)) or
             self.hasAtomicGroup(self.ast_root);
-        // The memo keeps those loops from re-exploring failed states, which
-        // plain backtracking does exponentially often (see `SearchMemo`).
         var memo: SearchMemo = .{};
         defer memo.deinit(self.allocator);
-        // Without the memo the continuation matcher is exponential where this
-        // engine is not, so a search the memo has outgrown keeps 0.5.2's
-        // matching here, its loops included (`findFromWithPrefix`).
         memo.referenced = self.referenced;
         self.memo = if (use_memo and allow_memo) &memo else null;
         self.hybrid = use_memo and allow_memo and !capture_continuations;
+        var cont_scratch: ContScratch = .{ .arena = std.heap.ArenaAllocator.init(self.allocator) };
+        defer cont_scratch.deinit(self.allocator);
+        self.cont_scratch = &cont_scratch;
         defer {
             self.memo = null;
             self.hybrid = false;
+            self.cont_scratch = null;
         }
         const anchored_start = self.isAnchoredStart(self.ast_root);
         if (anchored_start and pos > 0) return null;
@@ -332,6 +333,19 @@ pub const BacktrackEngine = struct {
                 // executing matching states; all real candidates still share
                 // the single budget initialized above.
                 pos += std.mem.indexOf(u8, input[pos..], literal) orelse return null;
+                if (anchored_start and pos > 0) return null;
+            } else if (first_byte_single) |b| {
+                if (pos >= input.len) return null;
+                pos = std.mem.indexOfScalarPos(u8, input, pos, b) orelse return null;
+                if (anchored_start and pos > 0) return null;
+            } else if (first_bytes) |fb| {
+                if (pos >= input.len) return null;
+                if (codepoint_search) {
+                    while (pos < input.len and !fb[input[pos]]) pos = nextCodepointStart(input, pos);
+                } else {
+                    while (pos < input.len and !fb[input[pos]]) pos += 1;
+                }
+                if (pos >= input.len) return null;
                 if (anchored_start and pos > 0) return null;
             }
             self.resetCaptures();
@@ -745,29 +759,59 @@ pub const BacktrackEngine = struct {
         target: usize,
     };
 
+    const ContinuationChoice = struct {
+        head: ?*ContinuationLink,
+        position: usize,
+        flags: common.CompileFlags,
+        captures: []CaptureGroup,
+        /// The length of `path` when this choice was saved.
+        path_len: usize,
+    };
+
+    const ContScratch = struct {
+        arena: std.heap.ArenaAllocator,
+        choices: std.ArrayList(ContinuationChoice) = .empty,
+        in_use: bool = false,
+
+        fn deinit(self: *ContScratch, allocator: std.mem.Allocator) void {
+            self.choices.deinit(allocator);
+            self.arena.deinit();
+        }
+    };
+
     fn matchWithContinuations(self: *BacktrackEngine, root: *ast.Node, start: usize, comptime reverse: bool, mode: ContinuationMode) anyerror!?usize {
         // ECMA-262 CompileSubpattern passes a continuation through every choice.
         // An ending position alone cannot represent paths whose captures differ:
         // a later backreference must be able to reject one and accept another.
-        const Choice = struct {
-            head: ?*ContinuationLink,
-            position: usize,
-            flags: common.CompileFlags,
-            captures: []CaptureGroup,
-            /// The length of `path` when this choice was saved.
-            path_len: usize,
-        };
-        const initial = try self.allocator.dupe(CaptureGroup, self.captures);
-        defer self.allocator.free(initial);
+        const Choice = ContinuationChoice;
+        var initial_snap: CaptureSnapshot = undefined;
+        const initial = initial_snap.take(self) orelse return error.OutOfMemory;
+        defer initial_snap.release(self);
         var completed = false;
         defer if (!completed) {
             @memcpy(self.captures, initial);
         };
         const original_flags = self.flags;
         defer self.flags = original_flags;
-        var arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer arena.deinit();
-        const allocator = arena.allocator();
+
+        const use_shared = if (self.cont_scratch) |sc| !sc.in_use else false;
+        var local_arena = if (!use_shared) std.heap.ArenaAllocator.init(self.allocator) else undefined;
+        defer if (!use_shared) local_arena.deinit();
+        var local_choices: std.ArrayList(Choice) = .empty;
+        defer if (!use_shared) local_choices.deinit(self.allocator);
+
+        if (use_shared) {
+            const sc = self.cont_scratch.?;
+            sc.in_use = true;
+            _ = sc.arena.reset(.retain_capacity);
+            sc.choices.clearRetainingCapacity();
+        }
+        defer if (use_shared) {
+            self.cont_scratch.?.in_use = false;
+        };
+
+        const allocator = if (use_shared) self.cont_scratch.?.arena.allocator() else local_arena.allocator();
+        const choices = if (use_shared) &self.cont_scratch.?.choices else &local_choices;
         var pool = ContinuationPool{ .allocator = allocator };
         // This invocation's generation in the memo (see `SearchMemo`), and the
         // loop states on the path being tried, which all succeed if it does.
@@ -790,8 +834,6 @@ pub const BacktrackEngine = struct {
         defer listed.deinit(self.allocator);
         if (mode == .collect) for (mode.collect.items) |end| try listed.put(self.allocator, end, {});
         var retired_captures: std.ArrayList([]CaptureGroup) = .empty;
-        var choices: std.ArrayList(Choice) = .empty;
-        defer choices.deinit(self.allocator);
         var head: ?*ContinuationLink = try pool.push(null, .{ .node = root });
         var position = start;
         while (true) {
@@ -1195,32 +1237,83 @@ pub const BacktrackEngine = struct {
     }
 
     fn matchConcat(self: *BacktrackEngine, concat: ast.Node.Concat, pos: usize) ?usize {
-        const left_has_choices = self.hasQuantifiers(concat.left) or self.hasAlternation(concat.left);
-        const right_has_choices = self.hasQuantifiers(concat.right) or self.hasAlternation(concat.right);
+        // Fast-path deterministic leading elements iteratively along right-leaning
+        // concat spines (zero heap allocations and O(1) stack frames for long
+        // literal/atom prefixes followed by quantifiers/alternations).
+        var cur_pos = pos;
+        var cur_left = concat.left;
+        var cur_right = concat.right;
+        var cur_concat_node: ?*ast.Node = null;
+        var prefix_snap: CaptureSnapshot = undefined;
+        var prefix_caps: ?[]CaptureGroup = null;
+        defer if (prefix_caps != null) prefix_snap.release(self);
+
+        while (!self.hasQuantifiers(cur_left) and !self.hasAlternation(cur_left)) {
+            if (prefix_caps == null and self.captures.len > 0) {
+                prefix_caps = prefix_snap.take(self) orelse return null;
+            }
+            cur_pos = self.matchNode(cur_left, cur_pos) orelse {
+                if (prefix_caps) |caps| @memcpy(self.captures, caps);
+                return null;
+            };
+            if (cur_right.node_type != .concat) {
+                if (self.matchNode(cur_right, cur_pos)) |end| return end;
+                if (prefix_caps) |caps| @memcpy(self.captures, caps);
+                return null;
+            }
+            cur_concat_node = cur_right;
+            cur_left = cur_right.data.concat.left;
+            cur_right = cur_right.data.concat.right;
+        }
+        if (cur_concat_node) |cn| {
+            if (self.hybrid and cur_left.facts.trailing_choice_loop) {
+                if (self.continuationFirst(cn, cur_pos)) |end| return end;
+                if (prefix_caps) |caps| @memcpy(self.captures, caps);
+                return null;
+            }
+        }
+
+        const left_has_choices = self.hasQuantifiers(cur_left) or self.hasAlternation(cur_left);
+        const right_has_choices = self.hasQuantifiers(cur_right) or self.hasAlternation(cur_right);
 
         if (left_has_choices or right_has_choices) {
             // Save captures before collecting positions (collection may corrupt them)
             var clean_snap: CaptureSnapshot = undefined;
-            const clean_captures = clean_snap.take(self) orelse return null;
+            const clean_captures = clean_snap.take(self) orelse {
+                if (prefix_caps) |caps| @memcpy(self.captures, caps);
+                return null;
+            };
             defer clean_snap.release(self);
 
             // Collect all possible left-side ending positions
-            var left_positions = std.ArrayList(usize).initCapacity(self.allocator, 0) catch |err| return self.failWith(err, @as(?usize, null));
+            var left_positions = std.ArrayList(usize).initCapacity(self.allocator, 0) catch |err| {
+                if (prefix_caps) |caps| @memcpy(self.captures, caps);
+                return self.failWith(err, @as(?usize, null));
+            };
             defer left_positions.deinit(self.allocator);
 
             if (left_has_choices) {
-                self.collectAllMatches(concat.left, pos, &left_positions) catch |err| return self.failWith(err, @as(?usize, null));
+                self.collectAllMatches(cur_left, cur_pos, &left_positions) catch |err| {
+                    if (prefix_caps) |caps| @memcpy(self.captures, caps);
+                    return self.failWith(err, @as(?usize, null));
+                };
             } else {
-                if (self.matchNode(concat.left, pos)) |end| {
-                    left_positions.append(self.allocator, end) catch |err| return self.failWith(err, @as(?usize, null));
+                if (self.matchNode(cur_left, cur_pos)) |end| {
+                    left_positions.append(self.allocator, end) catch |err| {
+                        if (prefix_caps) |caps| @memcpy(self.captures, caps);
+                        return self.failWith(err, @as(?usize, null));
+                    };
                 }
             }
 
             // The capture-fixup re-match below is only needed when the left side
             // actually has groups; skipping it keeps `\p{…}+`-style scans linear.
-            const left_has_groups = self.hasCapturingGroup(concat.left);
+            const left_has_groups = self.hasCapturingGroup(cur_left);
             var saved_snap: CaptureSnapshot = undefined;
-            const saved_captures = saved_snap.take(self) orelse return null;
+            const saved_captures = saved_snap.take(self) orelse {
+                if (prefix_caps) |caps| @memcpy(self.captures, caps);
+                return null;
+            };
             defer saved_snap.release(self);
             for (left_positions.items) |left_end| {
                 // Restore clean captures before each attempt
@@ -1229,9 +1322,9 @@ pub const BacktrackEngine = struct {
                 // Re-match left to this specific end position to set captures correctly
                 if (left_has_groups) {
                     if (left_has_choices) {
-                        if (!self.matchNodeConstrained(concat.left, pos, left_end)) continue;
+                        if (!self.matchNodeConstrained(cur_left, cur_pos, left_end)) continue;
                     } else {
-                        const fixed_end = self.matchNode(concat.left, pos) orelse continue;
+                        const fixed_end = self.matchNode(cur_left, cur_pos) orelse continue;
                         if (fixed_end != left_end) continue;
                     }
                 }
@@ -1239,79 +1332,83 @@ pub const BacktrackEngine = struct {
                 // Save captures after left match
                 @memcpy(saved_captures, self.captures);
 
-                if (right_has_choices and self.hybrid and self.tailLoopNeedsContinuations(concat.right)) {
+                if (right_has_choices and self.hybrid and self.tailLoopNeedsContinuations(cur_right)) {
                     // Only the right side's first end matters here, and the
                     // continuation matcher finds it without collecting the
                     // others (`continuationFirst`).
-                    if (self.matchNode(concat.right, left_end)) |result| return result;
+                    if (self.matchNode(cur_right, left_end)) |result| return result;
                 } else if (right_has_choices) {
                     // Right side also has choices - collect all right positions
-                    var right_positions = std.ArrayList(usize).initCapacity(self.allocator, 0) catch |err| return self.failWith(err, @as(?usize, null));
+                    var right_positions = std.ArrayList(usize).initCapacity(self.allocator, 0) catch |err| {
+                        if (prefix_caps) |caps| @memcpy(self.captures, caps);
+                        return self.failWith(err, @as(?usize, null));
+                    };
                     defer right_positions.deinit(self.allocator);
 
-                    self.collectAllMatches(concat.right, left_end, &right_positions) catch |err| return self.failWith(err, @as(?usize, null));
+                    self.collectAllMatches(cur_right, left_end, &right_positions) catch |err| {
+                        if (prefix_caps) |caps| @memcpy(self.captures, caps);
+                        return self.failWith(err, @as(?usize, null));
+                    };
 
                     for (right_positions.items) |right_end| {
                         @memcpy(self.captures, saved_captures);
-                        if (self.matchNodeConstrained(concat.right, left_end, right_end)) return right_end;
+                        if (self.matchNodeConstrained(cur_right, left_end, right_end)) return right_end;
                     }
                 } else {
-                    if (self.matchNode(concat.right, left_end)) |result| {
+                    if (self.matchNode(cur_right, left_end)) |result| {
                         return result;
                     }
                 }
 
                 @memcpy(self.captures, saved_captures);
             }
-            if (!right_has_choices and self.needsAnchoredRepeatedAlternationRecovery(concat.left, concat.right)) {
+            if (!right_has_choices and self.needsAnchoredRepeatedAlternationRecovery(cur_left, cur_right)) {
                 var target = self.input.len;
-                while (target >= pos) {
+                while (target >= cur_pos) {
                     @memcpy(self.captures, clean_captures);
-                    const screened = self.matchNode(concat.right, target) orelse {
-                        if (target == pos) break;
+                    const screened = self.matchNode(cur_right, target) orelse {
+                        if (target == cur_pos) break;
                         target -= 1;
                         continue;
                     };
                     @memcpy(self.captures, clean_captures);
-                    if (self.matchNodeConstrained(concat.left, pos, target)) {
+                    if (self.matchNodeConstrained(cur_left, cur_pos, target)) {
                         @memcpy(self.captures, clean_captures);
-                        _ = self.matchNodeConstrained(concat.left, pos, target);
-                        if (self.matchNode(concat.right, target)) |result| return result;
+                        _ = self.matchNodeConstrained(cur_left, cur_pos, target);
+                        if (self.matchNode(cur_right, target)) |result| return result;
                     }
                     _ = screened;
-                    if (target == pos) break;
+                    if (target == cur_pos) break;
                     target -= 1;
                 }
             }
-            @memcpy(self.captures, clean_captures);
+            if (prefix_caps) |caps| @memcpy(self.captures, caps) else @memcpy(self.captures, clean_captures);
             return null;
         } else {
-            // No choices anywhere in this sequence, so each element either
-            // matches where the previous one ended or the whole sequence fails:
-            // there is nothing to backtrack into. Walking the spine keeps a
-            // 31,000-element sequence to one native frame (#23); only nesting
-            // inside an element recurses, and the stack is touched at all only
-            // for a left-leaning spine.
+            // No choices anywhere in this sequence.
             var saved_snap: CaptureSnapshot = undefined;
-            const saved_caps = if (self.captures.len > 0) (saved_snap.take(self) orelse return null) else null;
+            const saved_caps = if (self.captures.len > 0) (saved_snap.take(self) orelse {
+                if (prefix_caps) |caps| @memcpy(self.captures, caps);
+                return null;
+            }) else null;
             defer if (saved_caps != null) saved_snap.release(self);
 
             var pending: std.ArrayList(*ast.Node) = .empty;
             defer pending.deinit(self.allocator);
-            var current_pos = pos;
-            var element = concat.left;
-            var tail: ?*ast.Node = concat.right;
+            var current_pos = cur_pos;
+            var element = cur_left;
+            var tail: ?*ast.Node = cur_right;
             while (true) {
                 if (element.node_type == .concat) {
                     pending.append(self.allocator, element.data.concat.right) catch |err| {
-                        if (saved_caps) |caps| @memcpy(self.captures, caps);
+                        if (prefix_caps) |caps| @memcpy(self.captures, caps) else if (saved_caps) |caps| @memcpy(self.captures, caps);
                         return self.failWith(err, @as(?usize, null));
                     };
                     element = element.data.concat.left;
                     continue;
                 }
                 current_pos = self.matchNode(element, current_pos) orelse {
-                    if (saved_caps) |caps| @memcpy(self.captures, caps);
+                    if (prefix_caps) |caps| @memcpy(self.captures, caps) else if (saved_caps) |caps| @memcpy(self.captures, caps);
                     return null;
                 };
                 if (pending.pop()) |deferred| {
@@ -1369,9 +1466,9 @@ pub const BacktrackEngine = struct {
                     // endpoints in the subtree's own order. Raw ascending splits
                     // choose the shortest valid capture and break ECMAScript
                     // backreference and alternation backtracking semantics.
-                    const base_captures = self.allocator.alloc(CaptureGroup, self.captures.len) catch |err| return self.failWith(err, false);
-                    defer self.allocator.free(base_captures);
-                    @memcpy(base_captures, self.captures);
+                    var base_snap: CaptureSnapshot = undefined;
+                    const base_captures = base_snap.take(self) orelse return false;
+                    defer base_snap.release(self);
 
                     var splits = std.ArrayList(usize).initCapacity(self.allocator, 0) catch |err| return self.failWith(err, false);
                     defer splits.deinit(self.allocator);
@@ -1402,18 +1499,40 @@ pub const BacktrackEngine = struct {
                 return self.matchQuantifierConstrained(node, pos, target_end);
             },
             .alternation => {
-                const saved = self.allocator.dupe(CaptureGroup, self.captures) catch |err| {
-                    self.match_error = err;
-                    return false;
-                };
-                defer self.allocator.free(saved);
-                const left = self.matchNodeConstrained(node.data.alternation.left, pos, target_end);
-                if (left and self.match_error == null) return true;
-                @memcpy(self.captures, saved);
-                if (self.match_error != null) return false;
-                const right = self.matchNodeConstrained(node.data.alternation.right, pos, target_end);
-                if (!right or self.match_error != null) @memcpy(self.captures, saved);
-                return right and self.match_error == null;
+                var snap: CaptureSnapshot = undefined;
+                const saved = snap.take(self) orelse return false;
+                defer snap.release(self);
+                var stack_buf: [32]*ast.Node = undefined;
+                var stack_len: usize = 2;
+                var heap_stack: std.ArrayList(*ast.Node) = .empty;
+                defer heap_stack.deinit(self.allocator);
+                stack_buf[0] = node.data.alternation.right;
+                stack_buf[1] = node.data.alternation.left;
+                while (stack_len > 0 or heap_stack.items.len > 0) {
+                    const branch = if (heap_stack.items.len > 0) heap_stack.pop().? else blk: {
+                        stack_len -= 1;
+                        break :blk stack_buf[stack_len];
+                    };
+                    if (branch.node_type == .alternation) {
+                        const pair = [_]*ast.Node{ branch.data.alternation.right, branch.data.alternation.left };
+                        for (pair) |child| {
+                            if (heap_stack.items.len == 0 and stack_len < stack_buf.len) {
+                                stack_buf[stack_len] = child;
+                                stack_len += 1;
+                            } else {
+                                heap_stack.append(self.allocator, child) catch |err| {
+                                    @memcpy(self.captures, saved);
+                                    return self.failWith(err, false);
+                                };
+                            }
+                        }
+                        continue;
+                    }
+                    if (self.matchNodeConstrained(branch, pos, target_end) and self.match_error == null) return true;
+                    @memcpy(self.captures, saved);
+                    if (self.match_error != null) return false;
+                }
+                return false;
             },
             .backref => {
                 return if (self.matchBackreference(node.data.backref, pos)) |end| end == target_end else false;
@@ -1482,9 +1601,9 @@ pub const BacktrackEngine = struct {
     }
 
     fn matchRepeatedChildConstrainedLinear(self: *BacktrackEngine, child: *ast.Node, pos: usize, target_end: usize, min: usize, max: ?usize) bool {
-        const saved = self.allocator.alloc(CaptureGroup, self.captures.len) catch |err| return self.failWith(err, false);
-        defer self.allocator.free(saved);
-        @memcpy(saved, self.captures);
+        var snap: CaptureSnapshot = undefined;
+        const saved = snap.take(self) orelse return false;
+        defer snap.release(self);
 
         var current = pos;
         var count: usize = 0;
@@ -1595,9 +1714,9 @@ pub const BacktrackEngine = struct {
         if (pos >= target_end) return false;
         if (max) |m| if (count >= m) return false;
 
-        const saved = self.allocator.alloc(CaptureGroup, self.captures.len) catch |err| return self.failWith(err, false);
-        defer self.allocator.free(saved);
-        @memcpy(saved, self.captures);
+        var snap: CaptureSnapshot = undefined;
+        const saved = snap.take(self) orelse return false;
+        defer snap.release(self);
 
         var ends = std.ArrayList(usize).initCapacity(self.allocator, 0) catch |err| return self.failWith(err, false);
         defer ends.deinit(self.allocator);
@@ -2217,9 +2336,31 @@ pub const BacktrackEngine = struct {
                 }
             },
             .alternation => {
-                // Collect from both branches
-                try self.collectAllMatches(node.data.alternation.left, pos, positions);
-                try self.collectAllMatches(node.data.alternation.right, pos, positions);
+                var stack_buf: [32]*ast.Node = undefined;
+                var stack_len: usize = 2;
+                var heap_stack: std.ArrayList(*ast.Node) = .empty;
+                defer heap_stack.deinit(self.allocator);
+                stack_buf[0] = node.data.alternation.right;
+                stack_buf[1] = node.data.alternation.left;
+                while (stack_len > 0 or heap_stack.items.len > 0) {
+                    const branch = if (heap_stack.items.len > 0) heap_stack.pop().? else blk: {
+                        stack_len -= 1;
+                        break :blk stack_buf[stack_len];
+                    };
+                    if (branch.node_type == .alternation) {
+                        const pair = [_]*ast.Node{ branch.data.alternation.right, branch.data.alternation.left };
+                        for (pair) |child| {
+                            if (heap_stack.items.len == 0 and stack_len < stack_buf.len) {
+                                stack_buf[stack_len] = child;
+                                stack_len += 1;
+                            } else {
+                                try heap_stack.append(self.allocator, child);
+                            }
+                        }
+                        continue;
+                    }
+                    try self.collectAllMatches(branch, pos, positions);
+                }
             },
             .class_set => {
                 if (node.data.class_set.hasStrings()) {
@@ -2297,11 +2438,9 @@ pub const BacktrackEngine = struct {
     }
 
     fn matchBoundedRepeatConstrained(self: *BacktrackEngine, repeat: ast.Node.Repeat, pos: usize, target: usize, comptime reverse: bool) bool {
-        const saved = self.allocator.dupe(CaptureGroup, self.captures) catch |err| {
-            self.match_error = err;
-            return false;
-        };
-        defer self.allocator.free(saved);
+        var snap: CaptureSnapshot = undefined;
+        const saved = snap.take(self) orelse return false;
+        defer snap.release(self);
         var unused: std.ArrayList(usize) = .empty;
         defer unused.deinit(self.allocator);
         const matched = self.collectBoundedRepeatMatchesInner(repeat, pos, &unused, target, saved, reverse, false) catch |err| {
@@ -2366,10 +2505,11 @@ pub const BacktrackEngine = struct {
         const Frame = BoundedRepeatFrame;
         const has_captures = self.hasCapturingGroup(repeat.child);
         if (self.match_error) |err| return err;
-        const saved: ?[]CaptureGroup = if (has_captures and target == null) try self.allocator.dupe(CaptureGroup, self.captures) else null;
+        var snap: CaptureSnapshot = undefined;
+        const saved: ?[]CaptureGroup = if (has_captures and target == null) (snap.take(self) orelse return error.OutOfMemory) else null;
         defer if (saved) |caps| {
             @memcpy(self.captures, caps);
-            self.allocator.free(caps);
+            snap.release(self);
         };
         var stack: std.ArrayList(Frame) = .empty;
         defer {
@@ -2463,11 +2603,9 @@ pub const BacktrackEngine = struct {
     }
 
     fn matchFixedRepeatConstrained(self: *BacktrackEngine, repeat: ast.Node.Repeat, pos: usize, target: usize, comptime reverse: bool) bool {
-        const saved = self.allocator.dupe(CaptureGroup, self.captures) catch |err| {
-            self.match_error = err;
-            return false;
-        };
-        defer self.allocator.free(saved);
+        var snap: CaptureSnapshot = undefined;
+        const saved = snap.take(self) orelse return false;
+        defer snap.release(self);
         var unused: std.ArrayList(usize) = .empty;
         defer unused.deinit(self.allocator);
         const matched = self.collectFixedRepeatMatchesInner(repeat, pos, &unused, target, saved, reverse) catch |err| {
@@ -2499,10 +2637,11 @@ pub const BacktrackEngine = struct {
             try nodes.append(self.allocator, .{ .pos = pos, .parent = std.math.maxInt(usize) });
             try frontier_ids.append(self.allocator, 0);
         }
-        const saved: ?[]CaptureGroup = if (has_captures and target == null) try self.allocator.dupe(CaptureGroup, self.captures) else null;
+        var snap: CaptureSnapshot = undefined;
+        const saved: ?[]CaptureGroup = if (has_captures and target == null) (snap.take(self) orelse return error.OutOfMemory) else null;
         defer if (saved) |caps| {
             @memcpy(self.captures, caps);
-            self.allocator.free(caps);
+            snap.release(self);
         };
         var frontier: std.ArrayList(usize) = .empty;
         defer frontier.deinit(self.allocator);
@@ -3781,18 +3920,40 @@ pub const BacktrackEngine = struct {
                 return std.mem.indexOfScalar(usize, starts.items, target_start) != null;
             },
             .alternation => {
-                const saved = self.allocator.dupe(CaptureGroup, self.captures) catch |err| {
-                    self.match_error = err;
-                    return false;
-                };
-                defer self.allocator.free(saved);
-                const left = self.matchReverseNodeConstrained(node.data.alternation.left, pos, target_start);
-                if (left and self.match_error == null) return true;
-                @memcpy(self.captures, saved);
-                if (self.match_error != null) return false;
-                const right = self.matchReverseNodeConstrained(node.data.alternation.right, pos, target_start);
-                if (!right or self.match_error != null) @memcpy(self.captures, saved);
-                return right and self.match_error == null;
+                var snap: CaptureSnapshot = undefined;
+                const saved = snap.take(self) orelse return false;
+                defer snap.release(self);
+                var stack_buf: [32]*ast.Node = undefined;
+                var stack_len: usize = 2;
+                var heap_stack: std.ArrayList(*ast.Node) = .empty;
+                defer heap_stack.deinit(self.allocator);
+                stack_buf[0] = node.data.alternation.right;
+                stack_buf[1] = node.data.alternation.left;
+                while (stack_len > 0 or heap_stack.items.len > 0) {
+                    const branch = if (heap_stack.items.len > 0) heap_stack.pop().? else blk: {
+                        stack_len -= 1;
+                        break :blk stack_buf[stack_len];
+                    };
+                    if (branch.node_type == .alternation) {
+                        const pair = [_]*ast.Node{ branch.data.alternation.right, branch.data.alternation.left };
+                        for (pair) |child| {
+                            if (heap_stack.items.len == 0 and stack_len < stack_buf.len) {
+                                stack_buf[stack_len] = child;
+                                stack_len += 1;
+                            } else {
+                                heap_stack.append(self.allocator, child) catch |err| {
+                                    @memcpy(self.captures, saved);
+                                    return self.failWith(err, false);
+                                };
+                            }
+                        }
+                        continue;
+                    }
+                    if (self.matchReverseNodeConstrained(branch, pos, target_start) and self.match_error == null) return true;
+                    @memcpy(self.captures, saved);
+                    if (self.match_error != null) return false;
+                }
+                return false;
             },
             .backref => return if (self.matchReverseBackreference(node.data.backref, pos)) |start| start == target_start else false,
             .lookahead => return if (self.matchLookahead(node.data.lookahead, pos)) |start| start == target_start else false,
@@ -3915,11 +4076,9 @@ pub const BacktrackEngine = struct {
                 const c = node.data.concat;
                 var right_positions = std.ArrayList(usize).initCapacity(self.allocator, 0) catch |err| return self.failWithError(err);
                 defer right_positions.deinit(self.allocator);
-                const base_captures = self.allocator.alloc(CaptureGroup, self.captures.len) catch |err| return self.failWithError(err);
-                defer self.allocator.free(base_captures);
-                // Preserve entry captures before enumerating `c.right` so
-                // backtracking over each `split` starts from clean captures.
-                @memcpy(base_captures, self.captures);
+                var base_snap: CaptureSnapshot = undefined;
+                const base_captures = base_snap.take(self) orelse return error.OutOfMemory;
+                defer base_snap.release(self);
                 try self.collectAllReverseMatches(c.right, pos, &right_positions);
 
                 for (right_positions.items) |split| {
@@ -3940,8 +4099,31 @@ pub const BacktrackEngine = struct {
                 }
             },
             .alternation => {
-                try self.collectAllReverseMatches(node.data.alternation.left, pos, positions);
-                try self.collectAllReverseMatches(node.data.alternation.right, pos, positions);
+                var stack_buf: [32]*ast.Node = undefined;
+                var stack_len: usize = 2;
+                var heap_stack: std.ArrayList(*ast.Node) = .empty;
+                defer heap_stack.deinit(self.allocator);
+                stack_buf[0] = node.data.alternation.right;
+                stack_buf[1] = node.data.alternation.left;
+                while (stack_len > 0 or heap_stack.items.len > 0) {
+                    const branch = if (heap_stack.items.len > 0) heap_stack.pop().? else blk: {
+                        stack_len -= 1;
+                        break :blk stack_buf[stack_len];
+                    };
+                    if (branch.node_type == .alternation) {
+                        const pair = [_]*ast.Node{ branch.data.alternation.right, branch.data.alternation.left };
+                        for (pair) |child| {
+                            if (heap_stack.items.len == 0 and stack_len < stack_buf.len) {
+                                stack_buf[stack_len] = child;
+                                stack_len += 1;
+                            } else {
+                                try heap_stack.append(self.allocator, child);
+                            }
+                        }
+                        continue;
+                    }
+                    try self.collectAllReverseMatches(branch, pos, positions);
+                }
             },
             .class_set => {
                 const set = node.data.class_set;
