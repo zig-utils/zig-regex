@@ -37,9 +37,10 @@ test "string anchor: \\Z end of text (before optional newline)" {
     try std.testing.expect(try regex.isMatch("abc"));
     try std.testing.expect(try regex.isMatch("xyzabc"));
 
-    // For now, \\Z behaves the same as \\z (we treat them the same)
-    // In a full implementation, \\Z would match before an optional final newline
-    try std.testing.expect(!try regex.isMatch("abc\n"));
+    // \\Z matches at end of text or immediately before a final newline
+    try std.testing.expect(try regex.isMatch("abc\n"));
+    try std.testing.expect(!try regex.isMatch("abc\n\n"));
+    try std.testing.expect(!try regex.isMatch("abc\nxyz"));
 }
 
 test "string anchors: \\A vs ^" {
