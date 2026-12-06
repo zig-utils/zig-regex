@@ -58,6 +58,11 @@ pub fn buildReverse(allocator: std.mem.Allocator, fwd: *NFA) !NFA {
     var rev = NFA.init(allocator);
     errdefer rev.deinit();
 
+    // Empty NFA has no forward start state to mark accepting.
+    if (fwd.states.items.len == 0 or fwd.start_state >= fwd.states.items.len) {
+        return rev;
+    }
+
     // One reverse state per forward state (same indices), then a new start.
     for (fwd.states.items) |_| _ = try rev.addState();
     const new_start = try rev.addState();
@@ -79,6 +84,14 @@ pub fn buildReverse(allocator: std.mem.Allocator, fwd: *NFA) !NFA {
     try rev.markAccepting(fwd.start_state);
 
     return rev;
+}
+
+/// Flags for running a reverse `LazyDfa` to locate the earliest forward start:
+/// reverse search must be unordered (longest reverse match), never leftmost-first.
+pub fn reverseFlags(flags: @import("common.zig").CompileFlags) @import("common.zig").CompileFlags {
+    var out = flags;
+    out.ecmascript = false;
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -115,7 +128,7 @@ fn expectReverseWholeMatch(pattern: []const u8, input: []const u8, should_match:
     var rev = try reverseOf(allocator, &re);
     defer rev.deinit();
 
-    var d = try dfa.LazyDfa.init(allocator, &rev, re.flags);
+    var d = try dfa.LazyDfa.init(allocator, &rev, reverseFlags(re.flags));
     defer d.deinit();
 
     const rinput = try reversedAlloc(allocator, input);
@@ -148,7 +161,7 @@ test "reverse NFA: longest match from end locates the start" {
     defer re.deinit();
     var rev = try buildReverse(allocator, @constCast(&re.nfa));
     defer rev.deinit();
-    var d = try dfa.LazyDfa.init(allocator, &rev, re.flags);
+    var d = try dfa.LazyDfa.init(allocator, &rev, reverseFlags(re.flags));
     defer d.deinit();
 
     // input "ab123cd": the digit run is [2,5). Reversed input is "dc321ba";
@@ -163,6 +176,30 @@ test "reverse NFA: longest match from end locates the start" {
     const back_len = sc.end.? - (input.len - end_pos);
     try std.testing.expectEqual(@as(usize, 3), back_len); // "123" has length 3
     try std.testing.expectEqual(@as(usize, 2), end_pos - back_len); // start offset
+}
+
+test "reverse NFA: ECMAScript alternation finds earliest start via unordered reverse DFA" {
+    const allocator = std.testing.allocator;
+    var re = try Regex.compileWithFlags(allocator, "b|ab", .{ .ecmascript = true });
+    defer re.deinit();
+    var rev = try buildReverse(allocator, @constCast(&re.nfa));
+    defer rev.deinit();
+    var d = try dfa.LazyDfa.init(allocator, &rev, reverseFlags(re.flags));
+    defer d.deinit();
+
+    const rinput = try reversedAlloc(allocator, "ab");
+    defer allocator.free(rinput);
+    const sc = try d.longestMatchFrom(rinput, 0);
+    try std.testing.expectEqual(@as(?usize, 2), sc.end);
+}
+
+test "reverse NFA: empty NFA does not panic or accept" {
+    const allocator = std.testing.allocator;
+    var empty = NFA.init(allocator);
+    defer empty.deinit();
+    var rev = try buildReverse(allocator, &empty);
+    defer rev.deinit();
+    try std.testing.expectEqual(@as(usize, 0), rev.states.items.len);
 }
 
 test "reverse DFA construction refuses literal assertion predicates" {
