@@ -95,7 +95,7 @@ pub fn requiredFactors(allocator: std.mem.Allocator, pattern: []const u8, flags:
 pub fn fromTree(allocator: std.mem.Allocator, root: *ast.Node, flags: common.CompileFlags, options: Options) !?Factors {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
-    var analyzer = Analyzer{ .arena = arena_state.allocator() };
+    var analyzer = Analyzer{ .arena = arena_state.allocator(), .flags = flags };
     const info = try analyzer.analyze(root, flags.case_insensitive);
     return collect(allocator, info, options);
 }
@@ -119,8 +119,17 @@ const Info = struct {
 
 const Analyzer = struct {
     arena: std.mem.Allocator,
+    flags: common.CompileFlags = .{},
 
     fn literal(self: *Analyzer, b: u8, fold: bool) !Info {
+        if (fold and !self.flags.bytes) {
+            // Non-ASCII UTF-8 bytes or Unicode-mode letters with non-ASCII folds
+            // (Kelvin sign U+212A -> 'k', long s U+017F -> 's') cannot be represented
+            // soundly as an ASCII-folded byte factor.
+            if (b >= 0x80) return .unknown;
+            if ((self.flags.unicode or self.flags.unicode_sets) and
+                (b == 'k' or b == 'K' or b == 's' or b == 'S')) return .unknown;
+        }
         const folded = fold and std.ascii.isAlphabetic(b);
         const bytes = try self.arena.alloc(u8, 1);
         bytes[0] = if (folded) std.ascii.toLower(b) else b;
@@ -173,7 +182,8 @@ const Analyzer = struct {
         if (min == 0) return .unknown;
         const one = try self.analyze(child, fold);
         if (one.exact != null) {
-            // Exactly one string repeated: `min` copies are always there.
+            if (one.exact.?.bytes.len == 0) return Info.empty;
+            // Exactly one non-empty string repeated: `min` copies are always there.
             var copies = Info.empty;
             var i: usize = 0;
             while (i < min and (copies.exact != null and copies.exact.?.bytes.len < max_factor_len)) : (i += 1)
@@ -193,10 +203,11 @@ const Analyzer = struct {
     }
 
     fn concatSpine(self: *Analyzer, node: *ast.Node, fold: bool) !Info {
-        // Walk the spine with an explicit stack: long literal runs are long
-        // left-leaning chains, and recursion per element would overflow.
+        // Walk the spine with an explicit stack and accumulate `inner` in a
+        // single mutable list (avoiding O(K^2) slice copying on long spines).
         var pending: std.ArrayList(*ast.Node) = .empty;
         try pending.append(self.arena, node);
+        var inner_acc: std.ArrayList(Str) = .empty;
         var acc = Info.empty;
         while (pending.pop()) |current| {
             if (current.node_type == .concat) {
@@ -204,8 +215,22 @@ const Analyzer = struct {
                 try pending.append(self.arena, current.data.concat.left);
                 continue;
             }
-            acc = try self.concat(acc, try self.analyze(current, fold));
+            const next = try self.analyze(current, fold);
+            if (next.inner.len > 0) try inner_acc.appendSlice(self.arena, next.inner);
+            var a_no_inner = acc;
+            a_no_inner.inner = &.{};
+            var b_no_inner = next;
+            b_no_inner.inner = &.{};
+            const merged = try self.concat(a_no_inner, b_no_inner);
+            if (merged.inner.len > 0) try inner_acc.appendSlice(self.arena, merged.inner);
+            acc = .{
+                .exact = merged.exact,
+                .prefix = merged.prefix,
+                .suffix = merged.suffix,
+                .inner = &.{},
+            };
         }
+        acc.inner = inner_acc.items;
         return acc;
     }
 

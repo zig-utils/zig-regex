@@ -2244,3 +2244,32 @@ test "regression: parser decimal escape overflow, /v OOB, nesting depth, in_clas
     // [\p{RGI_Emoji}] rejected without /v.
     try std.testing.expectError(RegexError.InvalidEscapeSequence, Regex.compileWithFlags(allocator, "[\\p{RGI_Emoji}]", .{ .unicode = true }));
 }
+
+test "regression: compiler caps NFA state blowup, /v matches astral dot, and factors handles empty repeats" {
+    const allocator = std.testing.allocator;
+    const factors_mod = @import("regex").factors;
+    // Nested bounded repeats must hit PatternTooComplex instead of OOMing.
+    try std.testing.expectError(RegexError.PatternTooComplex, Regex.compile(allocator, "(a{500}){500}"));
+
+    // /v dot matches astral code points like emoji.
+    {
+        var re = try Regex.compileWithFlags(allocator, "^.$", .{ .unicode_sets = true });
+        defer re.deinit();
+        try std.testing.expect(try re.isMatch("😀"));
+    }
+
+    // Empty repeated group must not hang factors.requiredFactors.
+    {
+        const f = try factors_mod.requiredFactors(allocator, "(?:){1000000000}", .{}, .{});
+        try std.testing.expect(f == null);
+    }
+
+    // Unicode /i factor must not fold 'k' as ASCII-only (misses U+212A Kelvin sign).
+    {
+        var f = try factors_mod.requiredFactors(allocator, "(?i:kelvin)", .{ .unicode = true }, .{ .min_len = 5 });
+        defer if (f) |*ff| ff.deinit(allocator);
+        if (f) |ff| {
+            if (ff.prefix) |p| try std.testing.expect(std.mem.indexOfScalar(u8, p.bytes, 'k') == null);
+        }
+    }
+}
