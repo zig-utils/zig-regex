@@ -13,6 +13,8 @@ const onepass = @import("onepass.zig");
 const unicode_mod = @import("unicode.zig");
 const factors = @import("factors.zig");
 const teddy_mod = @import("literals/teddy.zig");
+const ac_mod = @import("literals/aho_corasick.zig");
+const simd_mod = @import("literals/simd.zig");
 const literal_types = @import("literals/types.zig");
 
 const MAX_NFA_REPEAT_EXPANSION: usize = 10_000;
@@ -118,6 +120,12 @@ pub const Regex = struct {
 
     /// SIMD multi-literal Teddy searcher for 2..64 literal alternations.
     teddy: ?teddy_mod.Teddy.Owned = null,
+
+    /// Aho-Corasick multi-literal searcher for >64 literal alternations.
+    aho_corasick: ?ac_mod.AhoCorasick.Owned = null,
+
+    /// Pre-classified SIMD matcher for `opt_info.repeat_atom`, when present.
+    repeat_matcher: ?RepeatMatcher = null,
 
     /// A few unanchored search DFAs that `isMatch` returns after a call and
     /// takes again on the next, so the states it built stay built. Without it
@@ -368,6 +376,39 @@ pub const Regex = struct {
                     else => null,
                 };
             };
+            errdefer if (teddy_owned) |*t| {
+                var mut_t = t.*;
+                mut_t.deinit(allocator);
+            };
+
+            const ac_owned: ?ac_mod.AhoCorasick.Owned = blk: {
+                if (scoped_modes or teddy_owned != null) break :blk null;
+                if (flags.case_insensitive and (flags.unicode or flags.unicode_sets)) break :blk null;
+                const set = opt_info.literal_set orelse break :blk null;
+                if (set.len <= teddy_mod.max_patterns) break :blk null;
+                const pats = try allocator.alloc(literal_types.Pattern, set.len);
+                defer allocator.free(pats);
+                for (set, 0..) |lit, idx| {
+                    if (lit.len == 0) break :blk null;
+                    pats[idx] = .{ .id = @intCast(idx), .bytes = lit };
+                }
+                break :blk ac_mod.AhoCorasick.build(allocator, pats, .{
+                    .ascii_case_insensitive = flags.case_insensitive,
+                }) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => null,
+                };
+            };
+            errdefer if (ac_owned) |*ac| {
+                var mut_ac = ac.*;
+                mut_ac.deinit(allocator);
+            };
+
+            const effective_flags = if (scoped_modes) compiler.Compiler.scopedModesFlags(flags) else flags;
+            const repeat_matcher: ?RepeatMatcher = if (opt_info.repeat_atom) |ra|
+                RepeatMatcher.init(repeatTable(ra, effective_flags.case_insensitive))
+            else
+                null;
             tree.deinit();
 
             return Regex{
@@ -378,7 +419,7 @@ pub const Regex = struct {
                 .ast_tree = null,
                 .engine_type = .thompson_nfa,
                 .capture_count = capture_count,
-                .flags = if (scoped_modes) compiler.Compiler.scopedModesFlags(flags) else flags,
+                .flags = effective_flags,
                 .compile_flags = flags,
                 .opt_info = opt_info,
                 .named_captures = named_captures,
@@ -387,6 +428,8 @@ pub const Regex = struct {
                 .bounded_literal = bounded_literal,
                 .search_dfa_pool = search_dfa_pool,
                 .teddy = teddy_owned,
+                .aho_corasick = ac_owned,
+                .repeat_matcher = repeat_matcher,
             };
         }
     }
@@ -411,6 +454,7 @@ pub const Regex = struct {
         if (self.bounded_literal) |bl| self.allocator.free(bl.literal);
         if (self.search_dfa_pool) |pool| pool.destroy(self.allocator);
         if (self.teddy) |*t| t.deinit(self.allocator);
+        if (self.aho_corasick) |*ac| ac.deinit(self.allocator);
 
         deinitNamedCaptureMap(self.allocator, &self.named_captures);
         for (self.named_capture_list) |entry| self.allocator.free(entry.name);
@@ -482,21 +526,93 @@ pub const Regex = struct {
         return c;
     }
 
-    fn countPair(input: []const u8, b1: u8, b2: u8, o1: usize, o2: usize) u32 {
-        const hi = @max(o1, o2);
-        const L = sampleLayout(input);
-        var c: u32 = 0;
-        var w: usize = 0;
-        while (w < L.n) : (w += 1) {
-            const s = windowStart(input, L.win, L.n, w);
-            if (s + L.win <= hi) continue;
-            var p = s;
-            const stop = s + L.win - hi;
-            while (p < stop) : (p += 1) {
-                if (input[p + o1] == b1 and input[p + o2] == b2) c += 1;
+    /// Static English/code byte frequency rank (lower = rarer). Avoids per-search
+    /// input sampling while picking high-selectivity SIMD probe bytes.
+    const byte_freq_rank: [256]u8 = blk: {
+        var r: [256]u8 = @splat(16); // non-ASCII / control bytes are rare in text
+        // Printable ASCII baseline
+        for (0x20..0x7f) |b| r[b] = 80;
+        // Digits
+        for ('0'..'9' + 1) |b| r[b] = 140;
+        // Uppercase letters
+        for ('A'..'Z' + 1) |b| r[b] = 110;
+        // Common punctuation / whitespace / NUL
+        r[0] = 170;
+        r['\t'] = 180;
+        r['\r'] = 175;
+        r['\n'] = 240;
+        r[' '] = 255;
+        r['.'] = 190;
+        r[','] = 185;
+        r['_'] = 180;
+        r['-'] = 175;
+        r['('] = 165;
+        r[')'] = 165;
+        r['"'] = 160;
+        r['\''] = 155;
+        r['/'] = 155;
+        r[':'] = 155;
+        r[';'] = 155;
+        r['='] = 150;
+        // Lowercase letters by approximate English/code frequency
+        r['z'] = 40;
+        r['q'] = 42;
+        r['x'] = 50;
+        r['j'] = 52;
+        r['k'] = 75;
+        r['v'] = 85;
+        r['b'] = 100;
+        r['w'] = 110;
+        r['y'] = 115;
+        r['g'] = 120;
+        r['p'] = 125;
+        r['f'] = 130;
+        r['m'] = 135;
+        r['u'] = 145;
+        r['c'] = 155;
+        r['d'] = 170;
+        r['l'] = 180;
+        r['h'] = 190;
+        r['r'] = 210;
+        r['s'] = 215;
+        r['n'] = 220;
+        r['i'] = 225;
+        r['o'] = 230;
+        r['a'] = 235;
+        r['t'] = 245;
+        r['e'] = 250;
+        break :blk r;
+    };
+
+    fn pickRareOffsets(lit: []const u8, case_insensitive: bool) [2]usize {
+        if (lit.len < 2) return .{ 0, 0 };
+        var o1: usize = 0;
+        var r1: u8 = byte_freq_rank[if (case_insensitive) std.ascii.toLower(lit[0]) else lit[0]];
+        for (lit[1..], 1..) |b, idx| {
+            const rank = byte_freq_rank[if (case_insensitive) std.ascii.toLower(b) else b];
+            if (rank < r1) {
+                r1 = rank;
+                o1 = idx;
             }
         }
-        return c;
+        const b1 = if (case_insensitive) std.ascii.toLower(lit[o1]) else lit[o1];
+        var o2: usize = if (o1 == 0) lit.len - 1 else 0;
+        var r2: u8 = 255;
+        var found_distinct = false;
+        for (lit, 0..) |b, idx| {
+            if (idx == o1) continue;
+            const folded = if (case_insensitive) std.ascii.toLower(b) else b;
+            if (folded == b1) continue;
+            const rank = byte_freq_rank[folded];
+            const dist = if (idx > o1) idx - o1 else o1 - idx;
+            const cur_dist = if (o2 > o1) o2 - o1 else o1 - o2;
+            if (!found_distinct or rank < r2 or (rank == r2 and dist > cur_dist)) {
+                found_distinct = true;
+                r2 = rank;
+                o2 = idx;
+            }
+        }
+        return .{ o1, o2 };
     }
 
     /// Scalar two-byte-filtered substring search over starts in `[from, last]`.
@@ -509,87 +625,65 @@ pub const Regex = struct {
         return null;
     }
 
-    /// Per-search literal prefilter, decided once from a small spread sample so
-    /// it never regresses below a plain first-byte scan. Two strategies:
-    ///   - **first-byte**: SIMD `indexOfScalar` on the rarer probe byte, then
-    ///     verify — optimal when that byte is rare (e.g. `h` in `hello`);
-    ///   - **memmem**: a vectorized two-byte filter (the generic-SIMD search
-    ///     ripgrep/`memchr` use) testing two distinct probe bytes per 16-byte
-    ///     block with a cheap `@reduce(.Or)` (no ARM-hostile per-lane movemask),
-    ///     scalar-confirming only blocks that hit.
-    /// memmem is chosen when the anchor byte occurs much more often than the
-    /// two-byte pair (`anchor > 3·pair`): most anchor hits are then dead ends
-    /// (`f` in `if`/`for` but `fn` is rare), so first-byte's many failed SIMD
-    /// restarts cost more than memmem's filtered pass. When nearly every anchor
-    /// hit is also a pair hit (every `h` precedes the `o` of `hello`), there are
-    /// no wasted restarts and first-byte wins.
+    /// Zero-sampling rare-byte two-byte SIMD literal prefilter (4x-unrolled 64B loop).
     const LiteralPrefilter = struct {
         lit: []const u8,
         o1: usize,
         o2: usize,
-        use_memmem: bool,
 
-        fn init(input: []const u8, lit: []const u8) LiteralPrefilter {
-            if (lit.len < 2) return .{ .lit = lit, .o1 = 0, .o2 = 0, .use_memmem = false };
-            const oa: usize = 0;
-            var ob: usize = lit.len - 1;
-            if (lit[ob] == lit[oa]) {
-                var k: usize = 1;
-                while (k < lit.len) : (k += 1) {
-                    if (lit[k] != lit[oa]) {
-                        ob = k;
-                        break;
-                    }
-                }
-            }
-            const oa_count = countByte(input, lit[oa]);
-            const ob_count = countByte(input, lit[ob]);
-            const o1: usize = if (oa_count <= ob_count) oa else ob; // rarer = anchor
-            const o2: usize = if (o1 == oa) ob else oa;
-            const anchor_count = @min(oa_count, ob_count);
-            const pair = countPair(input, lit[o1], lit[o2], o1, o2);
-            return .{ .lit = lit, .o1 = o1, .o2 = o2, .use_memmem = anchor_count > pair *| 3 };
+        fn init(lit: []const u8) LiteralPrefilter {
+            const offs = pickRareOffsets(lit, false);
+            return .{ .lit = lit, .o1 = offs[0], .o2 = offs[1] };
         }
 
         fn next(self: LiteralPrefilter, input: []const u8, from: usize) ?usize {
             const lit = self.lit;
+            if (lit.len == 0) return if (from <= input.len) from else null;
             if (lit.len == 1) return std.mem.indexOfScalarPos(u8, input, from, lit[0]);
             if (from + lit.len > input.len) return null;
             const last = input.len - lit.len;
 
-            if (!self.use_memmem) {
-                var i = from + self.o1;
-                while (std.mem.indexOfScalarPos(u8, input, i, lit[self.o1])) |q| {
-                    const start = q - self.o1;
-                    if (start > last) return null;
-                    if (std.mem.eql(u8, input[start .. start + lit.len], lit)) return start;
-                    i = q + 1;
-                }
-                return null;
-            }
-
-            const W = memmem_width;
-            const v1: @Vector(W, u8) = @splat(lit[self.o1]);
-            const v2: @Vector(W, u8) = @splat(lit[self.o2]);
-            const hi = @max(self.o1, self.o2);
+            const V = @Vector(16, u8);
+            const v1: V = @splat(lit[self.o1]);
+            const v2: V = @splat(lit[self.o2]);
+            const o1 = self.o1;
+            const o2 = self.o2;
+            const hi = @max(o1, o2);
             var p = from;
-            while (p + hi + W <= input.len) {
-                const c1: @Vector(W, u8) = input[p + self.o1 ..][0..W].*;
-                const c2: @Vector(W, u8) = input[p + self.o2 ..][0..W].*;
-                const m: @Vector(W, bool) = (c1 == v1) & (c2 == v2);
-                if (@reduce(.Or, m)) {
-                    if (literalScalar(input, lit, p, @min(last, p + W - 1), self.o1, self.o2)) |r| return r;
+
+            while (p + hi + 64 <= input.len) : (p += 64) {
+                const h0 = (@as(V, input[p + o1 ..][0..16].*) == v1) & (@as(V, input[p + o2 ..][0..16].*) == v2);
+                const h1 = (@as(V, input[p + 16 + o1 ..][0..16].*) == v1) & (@as(V, input[p + 16 + o2 ..][0..16].*) == v2);
+                const h2 = (@as(V, input[p + 32 + o1 ..][0..16].*) == v1) & (@as(V, input[p + 32 + o2 ..][0..16].*) == v2);
+                const h3 = (@as(V, input[p + 48 + o1 ..][0..16].*) == v1) & (@as(V, input[p + 48 + o2 ..][0..16].*) == v2);
+                if (@reduce(.Or, h0 | h1 | h2 | h3)) {
+                    const masks = [4]u16{ @bitCast(h0), @bitCast(h1), @bitCast(h2), @bitCast(h3) };
+                    inline for (0..4) |lane_grp| {
+                        var bits = masks[lane_grp];
+                        while (bits != 0) : (bits &= bits - 1) {
+                            const j = p + lane_grp * 16 + @ctz(bits);
+                            if (j <= last and std.mem.eql(u8, input[j .. j + lit.len], lit)) return j;
+                        }
+                    }
                 }
-                p += W;
             }
-            return literalScalar(input, lit, p, last, self.o1, self.o2);
+            while (p + hi + 16 <= input.len) : (p += 16) {
+                const m = (@as(V, input[p + o1 ..][0..16].*) == v1) & (@as(V, input[p + o2 ..][0..16].*) == v2);
+                if (@reduce(.Or, m)) {
+                    var bits: u16 = @bitCast(m);
+                    while (bits != 0) : (bits &= bits - 1) {
+                        const j = p + @ctz(bits);
+                        if (j <= last and std.mem.eql(u8, input[j .. j + lit.len], lit)) return j;
+                    }
+                }
+            }
+            return literalScalar(input, lit, p, last, o1, o2);
         }
     };
 
-    /// One-shot literal search (picks the strategy and searches once). Looping
-    /// callers build a `LiteralPrefilter` once instead.
+    /// One-shot literal search. Looping callers build a `LiteralPrefilter` once.
     fn literalSearch(input: []const u8, lit: []const u8, from: usize) ?usize {
-        return LiteralPrefilter.init(input, lit).next(input, from);
+        return LiteralPrefilter.init(lit).next(input, from);
     }
 
     /// Whether a `\b` word boundary holds at `pos` (same rule as `vm.isWordBoundary`).
@@ -699,37 +793,48 @@ pub const Regex = struct {
         input: []const u8,
         lit: []const u8,
         last: usize, // last viable start index
-        lo0: u8,
-        hi0: u8,
-        loL: u8,
-        hiL: u8,
+        o1: usize,
+        o2: usize,
+        lo1: u8,
+        hi1: u8,
+        lo2: u8,
+        hi2: u8,
         pos: usize,
         done: bool,
 
         fn init(input: []const u8, lit: []const u8, from: usize) CiLiteralScanner {
             if (lit.len == 0 or lit.len > input.len) {
-                return .{ .input = input, .lit = lit, .last = 0, .lo0 = 0, .hi0 = 0, .loL = 0, .hiL = 0, .pos = 0, .done = true };
+                return .{ .input = input, .lit = lit, .last = 0, .o1 = 0, .o2 = 0, .lo1 = 0, .hi1 = 0, .lo2 = 0, .hi2 = 0, .pos = 0, .done = true };
             }
-            const last_byte = lit[lit.len - 1];
+            const offs = pickRareOffsets(lit, true);
+            const b1 = lit[offs[0]];
+            const b2 = lit[offs[1]];
             return .{
                 .input = input,
                 .lit = lit,
                 .last = input.len - lit.len,
-                .lo0 = std.ascii.toLower(lit[0]),
-                .hi0 = std.ascii.toUpper(lit[0]),
-                .loL = std.ascii.toLower(last_byte),
-                .hiL = std.ascii.toUpper(last_byte),
+                .o1 = offs[0],
+                .o2 = offs[1],
+                .lo1 = std.ascii.toLower(b1),
+                .hi1 = std.ascii.toUpper(b1),
+                .lo2 = std.ascii.toLower(b2),
+                .hi2 = std.ascii.toUpper(b2),
                 .pos = from,
                 .done = false,
             };
         }
 
+        inline fn matchLane(chunk: @Vector(16, u8), vlo: @Vector(16, u8), vhi: @Vector(16, u8), bit20: @Vector(16, u8), exact: bool, ci: bool) @Vector(16, bool) {
+            if (exact) return chunk == vlo;
+            if (ci) return (chunk | bit20) == vlo;
+            return (chunk == vlo) | (chunk == vhi);
+        }
+
         fn next(self: *CiLiteralScanner) ?usize {
             const len = self.lit.len;
             if (len == 1) {
-                // Single byte: a plain case-folded memchr2.
                 while (!self.done) {
-                    const p = indexOfCasePos(self.input, self.pos, self.lo0, self.hi0) orelse {
+                    const p = indexOfCasePos(self.input, self.pos, self.lo1, self.hi1) orelse {
                         self.done = true;
                         return null;
                     };
@@ -742,45 +847,66 @@ pub const Regex = struct {
                 }
                 return null;
             }
-            // Multi-byte: a single SIMD pass requires both the first and last
-            // literal byte (case-folded) to line up `len-1` apart before any
-            // verification — the case-insensitive analogue of ripgrep's
-            // first/last-byte memmem, which collapses common-first-byte false
-            // positives (e.g. the many `f`s when scanning for `fn`).
+            // Multi-byte: 4x-unrolled 64B SIMD two-rare-byte case-folded filter.
             const input = self.input;
             const V = @Vector(16, u8);
-            const v_lo0: V = @splat(self.lo0);
-            const v_hi0: V = @splat(self.hi0);
-            const v_loL: V = @splat(self.loL);
-            const v_hiL: V = @splat(self.hiL);
+            const v_lo1: V = @splat(self.lo1);
+            const v_hi1: V = @splat(self.hi1);
+            const v_lo2: V = @splat(self.lo2);
+            const v_hi2: V = @splat(self.hi2);
             const bit20: V = @splat(0x20);
-            const ci0 = (self.lo0 ^ self.hi0) == 0x20;
-            const ciL = (self.loL ^ self.hiL) == 0x20;
-            const lastoff = len - 1;
+            const eq1 = self.lo1 == self.hi1;
+            const eq2 = self.lo2 == self.hi2;
+            const ci1 = (self.lo1 ^ self.hi1) == 0x20;
+            const ci2 = (self.lo2 ^ self.hi2) == 0x20;
+            const o1 = self.o1;
+            const o2 = self.o2;
+            const hi = @max(o1, o2);
             while (!self.done) {
                 var i = self.pos;
-                while (i + 16 + lastoff <= input.len) : (i += 16) {
-                    const first: V = input[i..][0..16].*;
-                    const lastv: V = input[i + lastoff ..][0..16].*;
-                    const mf = if (self.lo0 == self.hi0) (first == v_lo0) else if (ci0) ((first | bit20) == v_lo0) else ((first == v_lo0) | (first == v_hi0));
-                    const ml = if (self.loL == self.hiL) (lastv == v_loL) else if (ciL) ((lastv | bit20) == v_loL) else ((lastv == v_loL) | (lastv == v_hiL));
-                    const hit = mf & ml;
+                while (i + hi + 64 <= input.len) : (i += 64) {
+                    const h0 = matchLane(input[i + o1 ..][0..16].*, v_lo1, v_hi1, bit20, eq1, ci1) &
+                        matchLane(input[i + o2 ..][0..16].*, v_lo2, v_hi2, bit20, eq2, ci2);
+                    const h1 = matchLane(input[i + 16 + o1 ..][0..16].*, v_lo1, v_hi1, bit20, eq1, ci1) &
+                        matchLane(input[i + 16 + o2 ..][0..16].*, v_lo2, v_hi2, bit20, eq2, ci2);
+                    const h2 = matchLane(input[i + 32 + o1 ..][0..16].*, v_lo1, v_hi1, bit20, eq1, ci1) &
+                        matchLane(input[i + 32 + o2 ..][0..16].*, v_lo2, v_hi2, bit20, eq2, ci2);
+                    const h3 = matchLane(input[i + 48 + o1 ..][0..16].*, v_lo1, v_hi1, bit20, eq1, ci1) &
+                        matchLane(input[i + 48 + o2 ..][0..16].*, v_lo2, v_hi2, bit20, eq2, ci2);
+                    if (@reduce(.Or, h0 | h1 | h2 | h3)) {
+                        const masks = [4]u16{ @bitCast(h0), @bitCast(h1), @bitCast(h2), @bitCast(h3) };
+                        inline for (0..4) |lane_grp| {
+                            var bits = masks[lane_grp];
+                            while (bits != 0) : (bits &= bits - 1) {
+                                const j = i + lane_grp * 16 + @ctz(bits);
+                                if (j <= self.last and std.ascii.eqlIgnoreCase(input[j .. j + len], self.lit)) {
+                                    self.pos = j + len;
+                                    return j;
+                                }
+                            }
+                        }
+                    }
+                }
+                while (i + hi + 16 <= input.len) : (i += 16) {
+                    const hit = matchLane(input[i + o1 ..][0..16].*, v_lo1, v_hi1, bit20, eq1, ci1) &
+                        matchLane(input[i + o2 ..][0..16].*, v_lo2, v_hi2, bit20, eq2, ci2);
                     if (@reduce(.Or, hit)) {
                         var bits: u16 = @bitCast(hit);
-                        while (bits != 0) {
+                        while (bits != 0) : (bits &= bits - 1) {
                             const j = i + @ctz(bits);
                             if (j <= self.last and std.ascii.eqlIgnoreCase(input[j .. j + len], self.lit)) {
-                                self.pos = j + len; // non-overlapping
+                                self.pos = j + len;
                                 return j;
                             }
-                            bits &= bits - 1;
                         }
                     }
                 }
                 // Scalar tail.
                 while (i <= self.last) : (i += 1) {
-                    const c0 = input[i];
-                    if ((c0 == self.lo0 or c0 == self.hi0) and
+                    const c1 = input[i + o1];
+                    const c2 = input[i + o2];
+                    if ((c1 == self.lo1 or c1 == self.hi1) and
+                        (c2 == self.lo2 or c2 == self.hi2) and
                         std.ascii.eqlIgnoreCase(input[i .. i + len], self.lit))
                     {
                         self.pos = i + len;
@@ -968,7 +1094,7 @@ pub const Regex = struct {
     /// state cap, so the caller can fall back to the NFA.
     fn countWithDfa(self: *const Regex, d: *dfa.LazyDfa, input: []const u8) dfa.Error!usize {
         const pf = self.dfaPrefilterActive();
-        const pref: ?LiteralPrefilter = if (self.opt_info.literal_prefix) |p| LiteralPrefilter.init(input, p) else null;
+        const pref: ?LiteralPrefilter = if (self.opt_info.literal_prefix) |p| LiteralPrefilter.init(p) else null;
         var n: usize = 0;
         var pos: usize = 0;
         while (pos <= input.len) {
@@ -1002,7 +1128,7 @@ pub const Regex = struct {
         defer if (tmp_vm) |*vv| vv.deinit();
 
         const pf = self.dfaPrefilterActive();
-        const pref: ?LiteralPrefilter = if (self.opt_info.literal_prefix) |p| LiteralPrefilter.init(input, p) else null;
+        const pref: ?LiteralPrefilter = if (self.opt_info.literal_prefix) |p| LiteralPrefilter.init(p) else null;
         var scan: usize = 0;
         while (scan <= input.len) {
             if (pf) {
@@ -1035,7 +1161,7 @@ pub const Regex = struct {
         defer if (tmp_vm) |*vv| vv.deinit();
 
         const pf = self.dfaPrefilterActive();
-        const pref: ?LiteralPrefilter = if (self.opt_info.literal_prefix) |p| LiteralPrefilter.init(input, p) else null;
+        const pref: ?LiteralPrefilter = if (self.opt_info.literal_prefix) |p| LiteralPrefilter.init(p) else null;
         var pos: usize = 0;
         while (pos <= input.len) {
             var scan = pos;
@@ -1236,12 +1362,134 @@ pub const Regex = struct {
         }
     };
 
-    fn repeatRunAt(input: []const u8, table: [256]bool, start: usize, max: usize) usize {
-        var p = start;
-        var run: usize = 0;
-        while (p < input.len and table[input[p]] and run < max) : (p += 1) run += 1;
-        return run;
-    }
+    /// Pre-classified SIMD byte-set matcher for repeated-atom fast paths.
+    const RepeatMatcher = union(enum) {
+        single: u8,
+        neg_single: u8,
+        pair: [2]u8,
+        range: struct { lo: u8, span: u8 },
+        shufti: simd_mod.Shufti,
+        table: [256]bool,
+
+        fn init(tbl: [256]bool) RepeatMatcher {
+            var n_set: usize = 0;
+            var first: u8 = 0;
+            var second: u8 = 0;
+            var last: u8 = 0;
+            var missing_byte: u8 = 0;
+            for (0..256) |b| {
+                if (tbl[b]) {
+                    if (n_set == 0) first = @intCast(b);
+                    if (n_set == 1) second = @intCast(b);
+                    last = @intCast(b);
+                    n_set += 1;
+                } else {
+                    missing_byte = @intCast(b);
+                }
+            }
+            if (n_set == 1) return .{ .single = first };
+            if (n_set == 255) return .{ .neg_single = missing_byte };
+            if (n_set == 2) return .{ .pair = .{ first, second } };
+            if (n_set > 2 and n_set < 256 and @as(usize, last) - @as(usize, first) + 1 == n_set) {
+                return .{ .range = .{ .lo = first, .span = last - first } };
+            }
+            if (simd_mod.Shufti.build(&tbl)) |sh| return .{ .shufti = sh };
+            return .{ .table = tbl };
+        }
+
+        fn findStart(self: *const RepeatMatcher, input: []const u8, from: usize) ?usize {
+            const V = @Vector(16, u8);
+            switch (self.*) {
+                .single => |b| return std.mem.indexOfScalarPos(u8, input, from, b),
+                .neg_single => |b| {
+                    const vb: V = @splat(b);
+                    var p = from;
+                    while (p + 16 <= input.len) : (p += 16) {
+                        const hit = @as(V, input[p..][0..16].*) != vb;
+                        if (@reduce(.Or, hit)) return p + @ctz(@as(u16, @bitCast(hit)));
+                    }
+                    while (p < input.len) : (p += 1) if (input[p] != b) return p;
+                    return null;
+                },
+                .pair => |ab| return indexOfCasePos(input, from, ab[0], ab[1]),
+                .range => |r| {
+                    const vlo: V = @splat(r.lo);
+                    const vspan: V = @splat(r.span);
+                    var p = from;
+                    while (p + 16 <= input.len) : (p += 16) {
+                        const hit = (@as(V, input[p..][0..16].*) -% vlo) <= vspan;
+                        if (@reduce(.Or, hit)) return p + @ctz(@as(u16, @bitCast(hit)));
+                    }
+                    while (p < input.len) : (p += 1) {
+                        if ((input[p] -% r.lo) <= r.span) return p;
+                    }
+                    return null;
+                },
+                .shufti => |sh| return sh.findFirst(input, from),
+                .table => |*t| {
+                    var p = from;
+                    while (p < input.len and !t[input[p]]) p += 1;
+                    return if (p < input.len) p else null;
+                },
+            }
+        }
+
+        fn runLen(self: *const RepeatMatcher, input: []const u8, start: usize, max: usize) usize {
+            const limit = start + @min(input.len - start, max);
+            const V = @Vector(16, u8);
+            var p = start;
+            switch (self.*) {
+                .single => |b| {
+                    const vb: V = @splat(b);
+                    while (p + 16 <= limit) : (p += 16) {
+                        const miss = @as(V, input[p..][0..16].*) != vb;
+                        if (@reduce(.Or, miss)) return (p + @ctz(@as(u16, @bitCast(miss)))) - start;
+                    }
+                    while (p < limit and input[p] == b) : (p += 1) {}
+                    return p - start;
+                },
+                .neg_single => |b| {
+                    if (std.mem.indexOfScalarPos(u8, input[0..limit], start, b)) |stop| return stop - start;
+                    return limit - start;
+                },
+                .pair => |ab| {
+                    if ((ab[0] ^ ab[1]) == 0x20) {
+                        const bit20: V = @splat(0x20);
+                        const lower: V = @splat(ab[0] | 0x20);
+                        while (p + 16 <= limit) : (p += 16) {
+                            const miss = (@as(V, input[p..][0..16].*) | bit20) != lower;
+                            if (@reduce(.Or, miss)) return (p + @ctz(@as(u16, @bitCast(miss)))) - start;
+                        }
+                    } else {
+                        const va: V = @splat(ab[0]);
+                        const vb: V = @splat(ab[1]);
+                        while (p + 16 <= limit) : (p += 16) {
+                            const c: V = input[p..][0..16].*;
+                            const miss = (c != va) & (c != vb);
+                            if (@reduce(.Or, miss)) return (p + @ctz(@as(u16, @bitCast(miss)))) - start;
+                        }
+                    }
+                    while (p < limit and (input[p] == ab[0] or input[p] == ab[1])) : (p += 1) {}
+                    return p - start;
+                },
+                .range => |r| {
+                    const vlo: V = @splat(r.lo);
+                    const vspan: V = @splat(r.span);
+                    while (p + 16 <= limit) : (p += 16) {
+                        const miss = (@as(V, input[p..][0..16].*) -% vlo) > vspan;
+                        if (@reduce(.Or, miss)) return (p + @ctz(@as(u16, @bitCast(miss)))) - start;
+                    }
+                    while (p < limit and (input[p] -% r.lo) <= r.span) : (p += 1) {}
+                    return p - start;
+                },
+                .shufti => |sh| return sh.skipWhile(input, start, limit) - start,
+                .table => |*t| {
+                    while (p < limit and t[input[p]]) : (p += 1) {}
+                    return p - start;
+                },
+            }
+        }
+    };
 
     fn repeatBoundsOk(run: usize, min: usize, max: usize) bool {
         return run >= min and run <= max;
@@ -1450,7 +1698,7 @@ pub const Regex = struct {
         // there can be no match (works for every engine).
         if (self.requiredAbsent(input)) return false;
         // `\bfn\b`-style bounded literal: SIMD literal scan + inline assertions.
-        if (self.bounded_literal) |bl| return self.boundedLiteralNext(bl, LiteralPrefilter.init(input, bl.literal), input, 0) != null;
+        if (self.bounded_literal) |bl| return self.boundedLiteralNext(bl, LiteralPrefilter.init(bl.literal), input, 0) != null;
         // Exact-literal fast path: a fixed-string pattern is a substring search.
         if (self.opt_info.exact_literal) |lit| {
             if (self.flags.case_insensitive) {
@@ -1459,28 +1707,25 @@ pub const Regex = struct {
             }
             return literalSearch(input, lit, 0) != null;
         }
-        // Repeated-atom fast path: a match exists iff some run of `table` bytes
-        // reaches the minimum length. Only taken when the path can honor any
-        // anchors: a trailing-`$`-only pattern (anchored_end without
-        // anchored_start) has no branch here, so it falls through to the general
-        // engine rather than the anchor-blind unanchored scan below.
+        // Repeated-atom fast path: a match exists iff some run of matching bytes
+        // reaches the minimum length.
         if (self.engine_type == .thompson_nfa) if (self.opt_info.repeat_atom) |ra| if (self.repeatAtomFastPathOk()) {
-            const table = repeatTable(ra, self.flags.case_insensitive);
+            const rm = &(self.repeat_matcher.?);
             const max = ra.max orelse std.math.maxInt(usize);
             if (self.opt_info.anchored_start and self.opt_info.anchored_end) {
-                const run = repeatRunAt(input, table, 0, max);
+                const run = rm.runLen(input, 0, max);
                 return run == input.len and repeatBoundsOk(run, ra.min, max);
             }
             if (self.opt_info.anchored_start) {
-                const run = repeatRunAt(input, table, 0, max);
+                const run = rm.runLen(input, 0, max);
                 return repeatBoundsOk(run, ra.min, max);
             }
+            if (ra.min == 0) return true;
             var p: usize = 0;
-            while (p < input.len) {
-                while (p < input.len and !table[input[p]]) p += 1;
-                var run: usize = 0;
-                while (p < input.len and table[input[p]]) : (p += 1) run += 1;
+            while (rm.findStart(input, p)) |start| {
+                const run = rm.runLen(input, start, ra.min);
                 if (run >= ra.min) return true;
+                p = start + run;
             }
             return false;
         };
@@ -1505,9 +1750,12 @@ pub const Regex = struct {
             }
             return false;
         };
-        // Literal-alternation fast path: SIMD Teddy (up to 64 literals, CS or CI) or LiteralSetScanner.
+        // Literal-alternation fast path: SIMD Teddy (<=64 literals), AhoCorasick (>64), or LiteralSetScanner.
         if (self.teddy) |*t| {
             return t.view.find(input, 0) != null;
+        }
+        if (self.aho_corasick) |*ac| {
+            return ac.view.isMatch(input);
         }
         if (self.opt_info.literal_set) |set| {
             if (!self.flags.case_insensitive) {
@@ -1712,7 +1960,7 @@ pub const Regex = struct {
         if (self.requiredAbsent(input)) return null;
         // `\bfn\b`-style bounded literal: SIMD literal scan + inline assertions.
         if (self.bounded_literal) |bl| {
-            if (self.boundedLiteralNext(bl, LiteralPrefilter.init(input, bl.literal), input, 0)) |m|
+            if (self.boundedLiteralNext(bl, LiteralPrefilter.init(bl.literal), input, 0)) |m|
                 return Match{ .slice = input[m[0]..m[1]], .start = m[0], .end = m[1] };
             return null;
         }
@@ -1727,32 +1975,29 @@ pub const Regex = struct {
             }
             return null;
         }
-        // Repeated-atom fast path: leftmost maximal run of `table` bytes.
+        // Repeated-atom fast path: leftmost maximal run of matching bytes.
         if (self.engine_type == .thompson_nfa) if (self.opt_info.repeat_atom) |ra| if (self.repeatAtomFastPathOk()) {
-            const table = repeatTable(ra, self.flags.case_insensitive);
+            const rm = &(self.repeat_matcher.?);
             const max = ra.max orelse std.math.maxInt(usize);
             if (self.opt_info.anchored_start and self.opt_info.anchored_end) {
-                const run = repeatRunAt(input, table, 0, max);
+                const run = rm.runLen(input, 0, max);
                 if (run == input.len and repeatBoundsOk(run, ra.min, max)) {
                     return Match{ .slice = input[0..run], .start = 0, .end = run };
                 }
                 return null;
             }
             if (self.opt_info.anchored_start) {
-                const run = repeatRunAt(input, table, 0, max);
+                const run = rm.runLen(input, 0, max);
                 if (repeatBoundsOk(run, ra.min, max)) {
                     return Match{ .slice = input[0..run], .start = 0, .end = run };
                 }
                 return null;
             }
             var p: usize = 0;
-            while (p < input.len) {
-                while (p < input.len and !table[input[p]]) p += 1;
-                if (p >= input.len) break;
-                const start = p;
-                var run: usize = 0;
-                while (p < input.len and table[input[p]] and run < max) : (p += 1) run += 1;
-                if (run >= ra.min) return Match{ .slice = input[start..p], .start = start, .end = p };
+            while (rm.findStart(input, p)) |start| {
+                const run = rm.runLen(input, start, max);
+                if (run >= ra.min) return Match{ .slice = input[start .. start + run], .start = start, .end = start + run };
+                p = start + run;
             }
             return null;
         };
@@ -1783,9 +2028,12 @@ pub const Regex = struct {
             }
             return null;
         };
-        // Literal-alternation fast path: SIMD Teddy or LiteralSetScanner, then `literalAt`.
+        // Literal-alternation fast path: SIMD Teddy (<=64), AhoCorasick (>64), or LiteralSetScanner.
         if (self.teddy) |*t| if (self.opt_info.literal_set) |set| {
             if (t.view.find(input, 0)) |hit| {
+                if (self.flags.ecmascript or hit.end - hit.start == t.view.max_len) {
+                    return Match{ .slice = input[hit.start..hit.end], .start = hit.start, .end = hit.end };
+                }
                 const best = if (self.flags.case_insensitive)
                     self.literalAtCI(set, input, hit.start)
                 else
@@ -1794,6 +2042,14 @@ pub const Regex = struct {
             }
             return null;
         };
+        if (self.aho_corasick) |*ac| {
+            const hit = if (self.flags.ecmascript)
+                ac.view.findLeftmostFirst(input, 0)
+            else
+                ac.view.findLeftmostLongest(input, 0);
+            if (hit) |h| return Match{ .slice = input[h.start..h.end], .start = h.start, .end = h.end };
+            return null;
+        }
         if (self.opt_info.literal_set) |set| {
             if (!self.flags.case_insensitive) {
                 const scanner = LiteralSetScanner.init(set, self.opt_info.first_bytes);
@@ -1920,16 +2176,13 @@ pub const Regex = struct {
             return null;
         }
         if (self.engine_type == .thompson_nfa) if (self.opt_info.repeat_atom) |ra| if (!self.opt_info.anchored_end and self.repeatAtomFastPathOk()) {
-            const table = repeatTable(ra, self.flags.case_insensitive);
+            const rm = &(self.repeat_matcher.?);
             const max = ra.max orelse std.math.maxInt(usize);
             var p = from;
-            while (p < input.len) {
-                while (p < input.len and !table[input[p]]) p += 1;
-                if (p >= input.len) break;
-                const match_start = p;
-                var run: usize = 0;
-                while (p < input.len and table[input[p]] and run < max) : (p += 1) run += 1;
-                if (run >= ra.min) return Match{ .slice = input[match_start..p], .start = match_start, .end = p };
+            while (rm.findStart(input, p)) |match_start| {
+                const run = rm.runLen(input, match_start, max);
+                if (run >= ra.min) return Match{ .slice = input[match_start .. match_start + run], .start = match_start, .end = match_start + run };
+                p = match_start + run;
             }
             return null;
         };
@@ -2037,7 +2290,7 @@ pub const Regex = struct {
 
         // `\bfn\b`-style bounded literal: SIMD literal scan + inline assertions.
         if (self.bounded_literal) |bl| {
-            const bpf = LiteralPrefilter.init(input, bl.literal);
+            const bpf = LiteralPrefilter.init(bl.literal);
             while (self.boundedLiteralNext(bl, bpf, input, pos)) |m| {
                 try matches.append(allocator, Match{ .slice = input[m[0]..m[1]], .start = m[0], .end = m[1] });
                 pos = if (m[1] > m[0]) m[1] else m[1] + 1;
@@ -2054,49 +2307,48 @@ pub const Regex = struct {
                 }
                 return matches.toOwnedSlice(allocator);
             }
-            const lpf = LiteralPrefilter.init(input, lit);
+            const lpf = LiteralPrefilter.init(lit);
             while (lpf.next(input, pos)) |i| {
                 try matches.append(allocator, Match{ .slice = input[i .. i + lit.len], .start = i, .end = i + lit.len });
                 pos = i + lit.len;
             }
             return matches.toOwnedSlice(allocator);
         }
-        // Repeated-atom fast path: each leftmost maximal run of `table` bytes
-        // (capped at max) is one non-overlapping match. No NFA, no per-match
-        // capture allocation. Honors anchors (see repeatAtomFastPathOk); an
-        // anchored pattern yields at most one match.
+        // Repeated-atom fast path: each leftmost maximal run of matching bytes.
         if (self.engine_type == .thompson_nfa) if (self.opt_info.repeat_atom) |ra| if (self.repeatAtomFastPathOk()) {
-            const table = repeatTable(ra, self.flags.case_insensitive);
+            const rm = &(self.repeat_matcher.?);
             const max = ra.max orelse std.math.maxInt(usize);
             if (self.opt_info.anchored_start and self.opt_info.anchored_end) {
-                const run = repeatRunAt(input, table, 0, max);
+                const run = rm.runLen(input, 0, max);
                 if (run == input.len and repeatBoundsOk(run, ra.min, max))
                     try matches.append(allocator, Match{ .slice = input[0..run], .start = 0, .end = run });
                 return matches.toOwnedSlice(allocator);
             }
             if (self.opt_info.anchored_start) {
-                const run = repeatRunAt(input, table, 0, max);
+                const run = rm.runLen(input, 0, max);
                 if (repeatBoundsOk(run, ra.min, max))
                     try matches.append(allocator, Match{ .slice = input[0..run], .start = 0, .end = run });
                 return matches.toOwnedSlice(allocator);
             }
-            while (pos < input.len) {
-                while (pos < input.len and !table[input[pos]]) pos += 1;
-                if (pos >= input.len) break;
-                const start = pos;
-                var run: usize = 0;
-                while (pos < input.len and table[input[pos]] and run < max) : (pos += 1) run += 1;
+            while (rm.findStart(input, pos)) |start| {
+                const run = rm.runLen(input, start, max);
+                pos = start + run;
                 if (run >= ra.min) {
                     try matches.append(allocator, Match{ .slice = input[start..pos], .start = start, .end = pos });
                 }
             }
             return matches.toOwnedSlice(allocator);
         };
-        // Literal-alternation fast path: SIMD Teddy or LiteralSetScanner, ended by `literalAt`.
+        // Literal-alternation fast path: SIMD Teddy (<=64), AhoCorasick (>64), or LiteralSetScanner.
         if (self.teddy) |*t| if (self.opt_info.literal_set) |set| {
             while (pos < input.len) {
                 const hit = t.view.find(input, pos) orelse break;
                 const start = hit.start;
+                if (self.flags.ecmascript or hit.end - start == t.view.max_len) {
+                    try matches.append(allocator, Match{ .slice = input[start..hit.end], .start = start, .end = hit.end });
+                    pos = hit.end;
+                    continue;
+                }
                 const best = if (self.flags.case_insensitive)
                     self.literalAtCI(set, input, start)
                 else
@@ -2110,6 +2362,17 @@ pub const Regex = struct {
             }
             return matches.toOwnedSlice(allocator);
         };
+        if (self.aho_corasick) |*ac| {
+            while (pos < input.len) {
+                const hit = (if (self.flags.ecmascript)
+                    ac.view.findLeftmostFirst(input, pos)
+                else
+                    ac.view.findLeftmostLongest(input, pos)) orelse break;
+                try matches.append(allocator, Match{ .slice = input[hit.start..hit.end], .start = hit.start, .end = hit.end });
+                pos = hit.end;
+            }
+            return matches.toOwnedSlice(allocator);
+        }
         if (self.opt_info.literal_set) |set| {
             if (!self.flags.case_insensitive) {
                 const scanner = LiteralSetScanner.init(set, self.opt_info.first_bytes);
@@ -2329,7 +2592,7 @@ pub const Regex = struct {
             {
                 // Build the SIMD prefilter once (it analyzes the buffer to pick a
                 // scan strategy) and reuse it across hits.
-                const pf = LiteralPrefilter.init(input, lit);
+                const pf = LiteralPrefilter.init(lit);
                 var pos: usize = 0;
                 while (pf.next(input, pos)) |i| {
                     const le = std.mem.indexOfScalarPos(u8, input, i, '\n') orelse input.len;
@@ -2382,7 +2645,7 @@ pub const Regex = struct {
                     const lit_sufficient = !self.opt_info.has_assertions and
                         !self.opt_info.anchored_start and !self.opt_info.anchored_end and
                         (self.isMatchInner(req, null, sdfa) catch false);
-                    const pf = LiteralPrefilter.init(input, req);
+                    const pf = LiteralPrefilter.init(req);
                     var pos: usize = 0;
                     while (pf.next(input, pos)) |hit| {
                         const le = std.mem.indexOfScalarPos(u8, input, hit, '\n') orelse input.len;
@@ -2506,7 +2769,7 @@ pub const Regex = struct {
 
         // `\bfn\b`-style bounded literal: SIMD literal scan + inline assertions.
         if (self.bounded_literal) |bl| {
-            const bpf = LiteralPrefilter.init(input, bl.literal);
+            const bpf = LiteralPrefilter.init(bl.literal);
             while (self.boundedLiteralNext(bl, bpf, input, pos)) |m| {
                 n += 1;
                 pos = if (m[1] > m[0]) m[1] else m[1] + 1;
@@ -2521,40 +2784,42 @@ pub const Regex = struct {
                 while (sc.next()) |_| n += 1;
                 return n;
             }
-            const lpf = LiteralPrefilter.init(input, lit);
+            const lpf = LiteralPrefilter.init(lit);
             while (lpf.next(input, pos)) |i| {
                 n += 1;
                 pos = i + lit.len;
             }
             return n;
         }
-        // Repeated-atom: count maximal runs of >= min table bytes. Honors anchors
-        // (see repeatAtomFastPathOk); anchored patterns yield at most one match.
+        // Repeated-atom: count maximal runs of >= min matching bytes.
         if (self.engine_type == .thompson_nfa) if (self.opt_info.repeat_atom) |ra| if (self.repeatAtomFastPathOk()) {
-            const table = repeatTable(ra, self.flags.case_insensitive);
+            const rm = &(self.repeat_matcher.?);
             const max = ra.max orelse std.math.maxInt(usize);
             if (self.opt_info.anchored_start and self.opt_info.anchored_end) {
-                const run = repeatRunAt(input, table, 0, max);
+                const run = rm.runLen(input, 0, max);
                 return if (run == input.len and repeatBoundsOk(run, ra.min, max)) 1 else 0;
             }
             if (self.opt_info.anchored_start) {
-                const run = repeatRunAt(input, table, 0, max);
+                const run = rm.runLen(input, 0, max);
                 return if (repeatBoundsOk(run, ra.min, max)) 1 else 0;
             }
-            while (pos < input.len) {
-                while (pos < input.len and !table[input[pos]]) pos += 1;
-                if (pos >= input.len) break;
-                var run: usize = 0;
-                while (pos < input.len and table[input[pos]] and run < max) : (pos += 1) run += 1;
+            while (rm.findStart(input, pos)) |start| {
+                const run = rm.runLen(input, start, max);
+                pos = start + run;
                 if (run >= ra.min) n += 1;
             }
             return n;
         };
-        // Literal-alternation: SIMD Teddy or LiteralSetScanner, ended by `literalAt`.
+        // Literal-alternation: SIMD Teddy (<=64), AhoCorasick (>64), or LiteralSetScanner.
         if (self.teddy) |*t| if (self.opt_info.literal_set) |set| {
             while (pos < input.len) {
                 const hit = t.view.find(input, pos) orelse break;
                 const start = hit.start;
+                if (self.flags.ecmascript or hit.end - start == t.view.max_len) {
+                    n += 1;
+                    pos = hit.end;
+                    continue;
+                }
                 const best = if (self.flags.case_insensitive)
                     self.literalAtCI(set, input, start)
                 else
@@ -2568,6 +2833,17 @@ pub const Regex = struct {
             }
             return n;
         };
+        if (self.aho_corasick) |*ac| {
+            while (pos < input.len) {
+                const hit = (if (self.flags.ecmascript)
+                    ac.view.findLeftmostFirst(input, pos)
+                else
+                    ac.view.findLeftmostLongest(input, pos)) orelse break;
+                n += 1;
+                pos = hit.end;
+            }
+            return n;
+        }
         if (self.opt_info.literal_set) |set| {
             if (!self.flags.case_insensitive) {
                 const scanner = LiteralSetScanner.init(set, self.opt_info.first_bytes);

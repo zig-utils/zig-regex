@@ -2531,3 +2531,71 @@ test "regression: ECMAScript lazy bounded repeat priority and negated ASCII clas
         try std.testing.expectEqual(@as(usize, 1), m.end);
     }
 }
+
+test "regression: >64 literal alternation uses AhoCorasick for leftmost-longest and ECMAScript leftmost-first" {
+    const allocator = std.testing.allocator;
+    var pat_buf = std.ArrayList(u8).empty;
+    defer pat_buf.deinit(allocator);
+    // 70 literals including overlapping prefix pair ("kw01" before "kw01long")
+    try pat_buf.appendSlice(allocator, "kw01|kw01long");
+    for (2..70) |i| {
+        try pat_buf.append(allocator, '|');
+        var tmp: [16]u8 = undefined;
+        const s = std.fmt.bufPrint(&tmp, "tok{d:0>3}", .{i}) catch unreachable;
+        try pat_buf.appendSlice(allocator, s);
+    }
+    const hay = "prefix kw01long middle tok069 end";
+
+    // Standard (leftmost-longest): matches "kw01long" then "tok069"
+    {
+        var re = try Regex.compile(allocator, pat_buf.items);
+        defer re.deinit();
+        try std.testing.expect(try re.isMatch(hay));
+        const m = (try re.find(hay)) orelse return error.TestExpectedMatch;
+        try std.testing.expectEqualStrings("kw01long", m.slice);
+        try std.testing.expectEqual(@as(usize, 2), try re.count(hay));
+        const all = try re.findAll(allocator, hay);
+        defer {
+            for (all) |*hit| hit.deinit(allocator);
+            allocator.free(all);
+        }
+        try std.testing.expectEqual(@as(usize, 2), all.len);
+        try std.testing.expectEqualStrings("kw01long", all[0].slice);
+        try std.testing.expectEqualStrings("tok069", all[1].slice);
+    }
+
+    // ECMAScript (leftmost-first): "kw01" comes before "kw01long", so matches "kw01"
+    {
+        var re = try Regex.compileWithFlags(allocator, pat_buf.items, .{ .ecmascript = true });
+        defer re.deinit();
+        const m = (try re.find(hay)) orelse return error.TestExpectedMatch;
+        try std.testing.expectEqualStrings("kw01", m.slice);
+    }
+
+    // Case-insensitive >64 literals
+    {
+        var re = try Regex.compileWithFlags(allocator, pat_buf.items, .{ .case_insensitive = true });
+        defer re.deinit();
+        const m = (try re.find("xxx TOK069 yyy")) orelse return error.TestExpectedMatch;
+        try std.testing.expectEqualStrings("TOK069", m.slice);
+    }
+}
+
+test "regression: SIMD RepeatMatcher variants across long buffers" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { pat: []const u8, ci: bool, input: []const u8, want: []const u8 }{
+        .{ .pat = "z+", .ci = false, .input = "................................zzzzzzzzzzzzzzzzzzzzzz...", .want = "zzzzzzzzzzzzzzzzzzzzzz" },
+        .{ .pat = "[^\\n]+", .ci = false, .input = "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\nhello world across 16 bytes\n", .want = "hello world across 16 bytes" },
+        .{ .pat = "a+", .ci = true, .input = "........................aAaAaAaAaAaAaAaAaAaA...", .want = "aAaAaAaAaAaAaAaAaAaA" },
+        .{ .pat = "[0-9]+", .ci = false, .input = "........................01234567890123456789...", .want = "01234567890123456789" },
+        .{ .pat = "\\w+", .ci = false, .input = "------------------------ident_1234567890_XYZ---", .want = "ident_1234567890_XYZ" },
+    };
+    for (cases) |c| {
+        var re = try Regex.compileWithFlags(allocator, c.pat, .{ .case_insensitive = c.ci });
+        defer re.deinit();
+        try std.testing.expect(try re.isMatch(c.input));
+        const m = (try re.find(c.input)) orelse return error.TestExpectedMatch;
+        try std.testing.expectEqualStrings(c.want, m.slice);
+        try std.testing.expectEqual(@as(usize, 1), try re.count(c.input));
+    }
+}

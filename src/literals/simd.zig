@@ -98,6 +98,191 @@ pub inline fn nonzeroMask(comptime W: usize, v: @Vector(W, u8)) @Int(.unsigned, 
     return @bitCast(v != zero);
 }
 
+/// Exact 16-byte SIMD byte-set matcher using nibble lookup tables (`tbl`/`pshufb`).
+/// Matches byte `b` iff `((lo[b & 0xF] & hi[b >> 4]) != 0) != negated`.
+pub const Shufti = struct {
+    lo: V16,
+    hi: V16,
+    negated: bool,
+
+    /// Try to build an exact Shufti matcher for `table` (returning null if neither
+    /// the set nor its complement fits in 8 nibble bitplanes).
+    pub fn build(table: *const [256]bool) ?Shufti {
+        if (buildDirect(table, false)) |s| return s;
+        if (buildDirect(table, true)) |s| return s;
+        return null;
+    }
+
+    fn buildDirect(table: *const [256]bool, invert: bool) ?Shufti {
+        // Partition by distinct non-zero 16-bit row masks (high nibble).
+        var row_masks: [16]u16 = @splat(0);
+        for (0..16) |hi| {
+            var mask: u16 = 0;
+            for (0..16) |lo| {
+                const b = (hi << 4) | lo;
+                if (table[b] != invert) mask |= @as(u16, 1) << @intCast(lo);
+            }
+            row_masks[hi] = mask;
+        }
+        var uniq: [8]u16 = undefined;
+        var n_uniq: usize = 0;
+        var fits_rows = true;
+        for (row_masks) |m| {
+            if (m == 0) continue;
+            var found = false;
+            for (uniq[0..n_uniq]) |u| {
+                if (u == m) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                if (n_uniq == 8) {
+                    fits_rows = false;
+                    break;
+                }
+                uniq[n_uniq] = m;
+                n_uniq += 1;
+            }
+        }
+        if (fits_rows) {
+            var lo_lut: [16]u8 = @splat(0);
+            var hi_lut: [16]u8 = @splat(0);
+            for (0..n_uniq) |k| {
+                const bit = @as(u8, 1) << @intCast(k);
+                const m = uniq[k];
+                for (0..16) |lo| {
+                    if ((m & (@as(u16, 1) << @intCast(lo))) != 0) lo_lut[lo] |= bit;
+                }
+                for (0..16) |hi| {
+                    if (row_masks[hi] == m) hi_lut[hi] |= bit;
+                }
+            }
+            return .{ .lo = lo_lut, .hi = hi_lut, .negated = invert };
+        }
+
+        // Partition by distinct non-zero 16-bit column masks (low nibble).
+        var col_masks: [16]u16 = @splat(0);
+        for (0..16) |lo| {
+            var mask: u16 = 0;
+            for (0..16) |hi| {
+                const b = (hi << 4) | lo;
+                if (table[b] != invert) mask |= @as(u16, 1) << @intCast(hi);
+            }
+            col_masks[lo] = mask;
+        }
+        n_uniq = 0;
+        for (col_masks) |m| {
+            if (m == 0) continue;
+            var found = false;
+            for (uniq[0..n_uniq]) |u| {
+                if (u == m) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                if (n_uniq == 8) return null;
+                uniq[n_uniq] = m;
+                n_uniq += 1;
+            }
+        }
+        var lo_lut: [16]u8 = @splat(0);
+        var hi_lut: [16]u8 = @splat(0);
+        for (0..n_uniq) |k| {
+            const bit = @as(u8, 1) << @intCast(k);
+            const m = uniq[k];
+            for (0..16) |hi| {
+                if ((m & (@as(u16, 1) << @intCast(hi))) != 0) hi_lut[hi] |= bit;
+            }
+            for (0..16) |lo| {
+                if (col_masks[lo] == m) lo_lut[lo] |= bit;
+            }
+        }
+        return .{ .lo = lo_lut, .hi = hi_lut, .negated = invert };
+    }
+
+    pub inline fn matchesByte(self: Shufti, b: u8) bool {
+        const lo_arr: [16]u8 = self.lo;
+        const hi_arr: [16]u8 = self.hi;
+        return ((lo_arr[b & 0x0f] & hi_arr[b >> 4]) != 0) != self.negated;
+    }
+
+    /// Return a 16-bit mask where bit `k` is set iff lane `k` of `chunk` is in the set.
+    pub inline fn matchMask16(self: Shufti, chunk: V16) u16 {
+        const low: V16 = @splat(0x0f);
+        const four: V16 = @splat(4);
+        const res = lookup16(self.lo, chunk & low) & lookup16(self.hi, chunk >> four);
+        const raw = nonzeroMask(16, res);
+        return if (self.negated) ~raw else raw;
+    }
+
+    /// Find the first byte in `hay[from..]` belonging to the set, or null.
+    pub fn findFirst(self: Shufti, hay: []const u8, from: usize) ?usize {
+        var p = from;
+        if (has_shuffle) {
+            const low: V16 = @splat(0x0f);
+            const four: V16 = @splat(4);
+            while (p + 16 <= hay.len) : (p += 16) {
+                const c: V16 = hay[p..][0..16].*;
+                const res = lookup16(self.lo, c & low) & lookup16(self.hi, c >> four);
+                const raw = nonzeroMask(16, res);
+                const m = if (self.negated) ~raw else raw;
+                if (m != 0) return p + @ctz(m);
+            }
+        }
+        while (p < hay.len) : (p += 1) {
+            if (self.matchesByte(hay[p])) return p;
+        }
+        return null;
+    }
+
+    /// Advance past bytes in `hay[from..limit]` that belong to the set.
+    /// Returns the index of the first byte NOT in the set (or `limit`).
+    pub fn skipWhile(self: Shufti, hay: []const u8, from: usize, limit: usize) usize {
+        var p = from;
+        if (has_shuffle) {
+            const low: V16 = @splat(0x0f);
+            const four: V16 = @splat(4);
+            while (p + 16 <= limit) : (p += 16) {
+                const c: V16 = hay[p..][0..16].*;
+                const res = lookup16(self.lo, c & low) & lookup16(self.hi, c >> four);
+                const raw = nonzeroMask(16, res);
+                const non_match = if (self.negated) raw else ~raw;
+                if (non_match != 0) return p + @ctz(non_match);
+            }
+        }
+        while (p < limit and self.matchesByte(hay[p])) : (p += 1) {}
+        return p;
+    }
+};
+
+test "Shufti matches common regex classes exactly" {
+    // \w: [0-9A-Za-z_]
+    var word_tbl: [256]bool = @splat(false);
+    for ('0'..'9' + 1) |b| word_tbl[b] = true;
+    for ('A'..'Z' + 1) |b| word_tbl[b] = true;
+    for ('a'..'z' + 1) |b| word_tbl[b] = true;
+    word_tbl['_'] = true;
+
+    const sw = Shufti.build(&word_tbl).?;
+    for (0..256) |b| {
+        try std.testing.expectEqual(word_tbl[b], sw.matchesByte(@intCast(b)));
+    }
+    try std.testing.expectEqual(@as(?usize, 18), sw.findFirst("------------------abc123---", 0));
+    try std.testing.expectEqual(@as(usize, 24), sw.skipWhile("------------------abc123---", 18, 27));
+
+    // \W: complement of \w
+    var non_word_tbl: [256]bool = undefined;
+    for (0..256) |b| non_word_tbl[b] = !word_tbl[b];
+    const snw = Shufti.build(&non_word_tbl).?;
+    for (0..256) |b| {
+        try std.testing.expectEqual(non_word_tbl[b], snw.matchesByte(@intCast(b)));
+    }
+    try std.testing.expectEqual(@as(?usize, 20), snw.findFirst("abcdefghijklmnopqrst!xyz", 0));
+    try std.testing.expectEqual(@as(usize, 18), snw.skipWhile("------------------abc", 0, 21));
+}
+
 test "lookup matches the scalar reference" {
     var prng = std.Random.DefaultPrng.init(0x5eed);
     const r = prng.random();
