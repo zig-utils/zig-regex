@@ -323,6 +323,8 @@ pub const BacktrackEngine = struct {
             self.memo = null;
             self.hybrid = false;
         }
+        const anchored_start = self.isAnchoredStart(self.ast_root);
+        if (anchored_start and pos > 0) return null;
         while (pos <= input.len) {
             if (prefix) |literal| {
                 // ECMA-262 RegExpBuiltinExec searches starts in order. A
@@ -330,6 +332,7 @@ pub const BacktrackEngine = struct {
                 // executing matching states; all real candidates still share
                 // the single budget initialized above.
                 pos += std.mem.indexOf(u8, input[pos..], literal) orelse return null;
+                if (anchored_start and pos > 0) return null;
             }
             self.resetCaptures();
             const end = if (capture_continuations)
@@ -369,6 +372,7 @@ pub const BacktrackEngine = struct {
                     };
                 }
             }
+            if (anchored_start) break;
             if (pos == input.len) break;
             pos = if (codepoint_search) nextCodepointStart(input, pos) else pos + 1;
         }
@@ -1112,10 +1116,26 @@ pub const BacktrackEngine = struct {
         };
     }
 
+    fn isAnchoredStart(self: *const BacktrackEngine, root: *ast.Node) bool {
+        var cur = root;
+        var multiline = self.flags.multiline;
+        while (true) switch (cur.node_type) {
+            .anchor => return cur.data.anchor == .start_text or (cur.data.anchor == .start_line and !multiline),
+            .concat => cur = cur.data.concat.left,
+            .group => {
+                if (cur.data.group.mod) |m| {
+                    if (m.m) |on| multiline = on;
+                }
+                cur = cur.data.group.child;
+            },
+            else => return false,
+        };
+    }
+
     fn matchNodeProgress(self: *BacktrackEngine, node: *ast.Node, pos: usize) ?usize {
-        const saved = self.allocator.alloc(CaptureGroup, self.captures.len) catch |err| return self.failWith(err, @as(?usize, null));
-        defer self.allocator.free(saved);
-        @memcpy(saved, self.captures);
+        var snap: CaptureSnapshot = undefined;
+        const saved = snap.take(self) orelse return null;
+        defer snap.release(self);
 
         if (self.matchNode(node, pos)) |end| {
             if (end > pos) return end;
@@ -1166,9 +1186,9 @@ pub const BacktrackEngine = struct {
 
         if (left_has_choices or right_has_choices) {
             // Save captures before collecting positions (collection may corrupt them)
-            const clean_captures = self.allocator.alloc(CaptureGroup, self.captures.len) catch |err| return self.failWith(err, @as(?usize, null));
-            defer self.allocator.free(clean_captures);
-            @memcpy(clean_captures, self.captures);
+            var clean_snap: CaptureSnapshot = undefined;
+            const clean_captures = clean_snap.take(self) orelse return null;
+            defer clean_snap.release(self);
 
             // Collect all possible left-side ending positions
             var left_positions = std.ArrayList(usize).initCapacity(self.allocator, 0) catch |err| return self.failWith(err, @as(?usize, null));
@@ -1185,6 +1205,9 @@ pub const BacktrackEngine = struct {
             // The capture-fixup re-match below is only needed when the left side
             // actually has groups; skipping it keeps `\p{…}+`-style scans linear.
             const left_has_groups = self.hasCapturingGroup(concat.left);
+            var saved_snap: CaptureSnapshot = undefined;
+            const saved_captures = saved_snap.take(self) orelse return null;
+            defer saved_snap.release(self);
             for (left_positions.items) |left_end| {
                 // Restore clean captures before each attempt
                 @memcpy(self.captures, clean_captures);
@@ -1200,8 +1223,6 @@ pub const BacktrackEngine = struct {
                 }
 
                 // Save captures after left match
-                const saved_captures = self.allocator.alloc(CaptureGroup, self.captures.len) catch |err| return self.failWith(err, @as(?usize, null));
-                defer self.allocator.free(saved_captures);
                 @memcpy(saved_captures, self.captures);
 
                 if (right_has_choices and self.hybrid and self.tailLoopNeedsContinuations(concat.right)) {
@@ -2091,9 +2112,9 @@ pub const BacktrackEngine = struct {
                 const right_has_choices = self.hasQuantifiers(c.right) or self.hasAlternation(c.right);
 
                 if (left_has_choices or right_has_choices) {
-                    const clean_captures = self.allocator.alloc(CaptureGroup, self.captures.len) catch |err| return self.failWithError(err);
-                    defer self.allocator.free(clean_captures);
-                    @memcpy(clean_captures, self.captures);
+                    var clean_snap: CaptureSnapshot = undefined;
+                    const clean_captures = clean_snap.take(self) orelse return error.OutOfMemory;
+                    defer clean_snap.release(self);
                     const before_len = positions.items.len;
 
                     // Collect all possible left-side endings
@@ -2110,14 +2131,14 @@ pub const BacktrackEngine = struct {
 
                     // For each left ending, set captures and try right side
                     const left_has_groups = self.hasCapturingGroup(c.left);
+                    var saved_snap: CaptureSnapshot = undefined;
+                    const saved = saved_snap.take(self) orelse return error.OutOfMemory;
+                    defer saved_snap.release(self);
                     for (left_positions.items) |left_end| {
                         // Enumerating the left side ran its loop bodies, and PCRE
                         // does not clear them per iteration, so start each end
                         // from the captures before the enumeration.
                         if (!self.flags.ecmascript) @memcpy(self.captures, clean_captures);
-                        // Save captures, set them for this left position, try right
-                        const saved = self.allocator.alloc(CaptureGroup, self.captures.len) catch |err| return self.failWithError(err);
-                        defer self.allocator.free(saved);
                         @memcpy(saved, self.captures);
 
                         // Set captures correctly for this left end position (only
@@ -2645,18 +2666,39 @@ pub const BacktrackEngine = struct {
     fn matchAlternation(self: *BacktrackEngine, alt: ast.Node.Alternation, pos: usize) ?usize {
         // CompileSubpattern (Disjunction): a failed alternative must not leak
         // captured strings into the next alternative's MatchState.
-        const saved = self.allocator.dupe(CaptureGroup, self.captures) catch |err| {
-            self.match_error = err;
-            return null;
-        };
-        defer self.allocator.free(saved);
-        const left = self.matchNode(alt.left, pos);
-        if (self.match_error == null) if (left) |end| return end;
-        @memcpy(self.captures, saved);
-        if (self.match_error != null) return null;
-        const right = self.matchNode(alt.right, pos);
-        if (right == null or self.match_error != null) @memcpy(self.captures, saved);
-        return if (self.match_error == null) right else null;
+        // Flatten nested left/right alternation spines iteratively so deep
+        // `a|b|c|...` chains do not overflow the C stack.
+        var snap: CaptureSnapshot = undefined;
+        const saved = snap.take(self) orelse return null;
+        defer snap.release(self);
+
+        // Fast path: 2-way alternation with non-alternation children.
+        if (alt.left.node_type != .alternation and alt.right.node_type != .alternation) {
+            const left = self.matchNode(alt.left, pos);
+            if (self.match_error == null) if (left) |end| return end;
+            @memcpy(self.captures, saved);
+            if (self.match_error != null) return null;
+            const right = self.matchNode(alt.right, pos);
+            if (right == null or self.match_error != null) @memcpy(self.captures, saved);
+            return if (self.match_error == null) right else null;
+        }
+
+        var stack: std.ArrayList(*ast.Node) = .empty;
+        defer stack.deinit(self.allocator);
+        stack.append(self.allocator, alt.right) catch |err| return self.failWith(err, @as(?usize, null));
+        stack.append(self.allocator, alt.left) catch |err| return self.failWith(err, @as(?usize, null));
+        while (stack.pop()) |branch| {
+            if (branch.node_type == .alternation) {
+                stack.append(self.allocator, branch.data.alternation.right) catch |err| return self.failWith(err, @as(?usize, null));
+                stack.append(self.allocator, branch.data.alternation.left) catch |err| return self.failWith(err, @as(?usize, null));
+                continue;
+            }
+            const res = self.matchNode(branch, pos);
+            if (self.match_error == null) if (res) |end| return end;
+            @memcpy(self.captures, saved);
+            if (self.match_error != null) return null;
+        }
+        return null;
     }
 
     fn matchStar(self: *BacktrackEngine, quant: ast.Node.Quantifier, pos: usize) ?usize {
@@ -2670,19 +2712,13 @@ pub const BacktrackEngine = struct {
     }
 
     fn matchStarGreedy(self: *BacktrackEngine, child: *ast.Node, pos: usize) ?usize {
-        // Try to match as many as possible, backtrack if needed
         var current_pos = pos;
-        var match_positions = std.ArrayList(usize).initCapacity(self.allocator, 0) catch |err| return self.failWith(err, @as(?usize, null));
-        defer match_positions.deinit(self.allocator);
+        var snap: CaptureSnapshot = undefined;
+        const saved = snap.take(self) orelse return null;
+        defer snap.release(self);
 
-        match_positions.append(self.allocator, current_pos) catch |err| return self.failWith(err, @as(?usize, null));
-
-        // Collect all possible match positions
         while (true) {
-            const saved = self.allocator.alloc(CaptureGroup, self.captures.len) catch |err| return self.failWith(err, @as(?usize, null));
-            defer self.allocator.free(saved);
             @memcpy(saved, self.captures);
-
             self.clearIterationCaptures(child);
             const next_pos = self.matchNodeProgress(child, current_pos) orelse {
                 @memcpy(self.captures, saved);
@@ -2693,12 +2729,8 @@ pub const BacktrackEngine = struct {
                 break;
             }
             current_pos = next_pos;
-            match_positions.append(self.allocator, current_pos) catch |err| return self.failWith(err, @as(?usize, null));
         }
-
-        // Greedy: return the longest match
-        std.debug.assert(match_positions.items.len != 0);
-        return match_positions.items[match_positions.items.len - 1];
+        return current_pos;
     }
 
     fn matchStarLazy(self: *BacktrackEngine, _: *ast.Node, pos: usize) ?usize {
@@ -2765,8 +2797,9 @@ pub const BacktrackEngine = struct {
         // earlier ones, so put back the captures from before them.
         var current_pos = pos;
         var i: usize = 0;
-        const entry: ?[]CaptureGroup = if (min > 1 and !self.flags.ecmascript and self.hasCapturingGroup(repeat.child)) self.allocator.dupe(CaptureGroup, self.captures) catch |err| return self.failWith(err, @as(?usize, null)) else null;
-        defer if (entry) |caps| self.allocator.free(caps);
+        var entry_snap: CaptureSnapshot = undefined;
+        const entry: ?[]CaptureGroup = if (min > 1 and !self.flags.ecmascript and self.hasCapturingGroup(repeat.child)) (entry_snap.take(self) orelse return null) else null;
+        defer if (entry != null) entry_snap.release(self);
         var iter_snap: CaptureSnapshot = undefined;
         while (i < min) : (i += 1) {
             const before = iter_snap.take(self) orelse return self.failWith(error.OutOfMemory, @as(?usize, null));
@@ -2795,8 +2828,9 @@ pub const BacktrackEngine = struct {
         // Match up to max times
         const max_count = max.?;
         if (repeat.greedy and i < max_count) {
-            const saved = self.allocator.alloc(CaptureGroup, self.captures.len) catch |err| return self.failWith(err, @as(?usize, null));
-            defer self.allocator.free(saved);
+            var saved_snap: CaptureSnapshot = undefined;
+            const saved = saved_snap.take(self) orelse return null;
+            defer saved_snap.release(self);
             // Greedy: try to match as many as possible
             while (i < max_count) : (i += 1) {
                 // ECMA-262 RepeatMatcher continues with the previous matchState
@@ -3439,9 +3473,9 @@ pub const BacktrackEngine = struct {
             return self.matchReverseNode(concat.left, split);
         }
 
-        const base_captures = self.allocator.alloc(CaptureGroup, self.captures.len) catch |err| return self.failWith(err, @as(?usize, null));
-        defer self.allocator.free(base_captures);
-        @memcpy(base_captures, self.captures);
+        var base_snap: CaptureSnapshot = undefined;
+        const base_captures = base_snap.take(self) orelse return null;
+        defer base_snap.release(self);
 
         var splits = std.ArrayList(usize).initCapacity(self.allocator, 0) catch |err| return self.failWith(err, @as(?usize, null));
         defer splits.deinit(self.allocator);
@@ -3460,18 +3494,36 @@ pub const BacktrackEngine = struct {
     fn matchReverseAlternation(self: *BacktrackEngine, alt: ast.Node.Alternation, pos: usize) ?usize {
         // CompileSubpattern (Disjunction): a failed alternative must not leak
         // captured strings into the next alternative's MatchState.
-        const saved = self.allocator.dupe(CaptureGroup, self.captures) catch |err| {
-            self.match_error = err;
-            return null;
-        };
-        defer self.allocator.free(saved);
-        const left = self.matchReverseNode(alt.left, pos);
-        if (self.match_error == null) if (left) |end| return end;
-        @memcpy(self.captures, saved);
-        if (self.match_error != null) return null;
-        const right = self.matchReverseNode(alt.right, pos);
-        if (right == null or self.match_error != null) @memcpy(self.captures, saved);
-        return if (self.match_error == null) right else null;
+        var snap: CaptureSnapshot = undefined;
+        const saved = snap.take(self) orelse return null;
+        defer snap.release(self);
+
+        if (alt.left.node_type != .alternation and alt.right.node_type != .alternation) {
+            const left = self.matchReverseNode(alt.left, pos);
+            if (self.match_error == null) if (left) |end| return end;
+            @memcpy(self.captures, saved);
+            if (self.match_error != null) return null;
+            const right = self.matchReverseNode(alt.right, pos);
+            if (right == null or self.match_error != null) @memcpy(self.captures, saved);
+            return if (self.match_error == null) right else null;
+        }
+
+        var stack: std.ArrayList(*ast.Node) = .empty;
+        defer stack.deinit(self.allocator);
+        stack.append(self.allocator, alt.right) catch |err| return self.failWith(err, @as(?usize, null));
+        stack.append(self.allocator, alt.left) catch |err| return self.failWith(err, @as(?usize, null));
+        while (stack.pop()) |branch| {
+            if (branch.node_type == .alternation) {
+                stack.append(self.allocator, branch.data.alternation.right) catch |err| return self.failWith(err, @as(?usize, null));
+                stack.append(self.allocator, branch.data.alternation.left) catch |err| return self.failWith(err, @as(?usize, null));
+                continue;
+            }
+            const res = self.matchReverseNode(branch, pos);
+            if (self.match_error == null) if (res) |end| return end;
+            @memcpy(self.captures, saved);
+            if (self.match_error != null) return null;
+        }
+        return null;
     }
 
     fn matchReverseGroup(self: *BacktrackEngine, group: ast.Node.Group, pos: usize) ?usize {
@@ -3501,9 +3553,10 @@ pub const BacktrackEngine = struct {
     fn matchReverseStar(self: *BacktrackEngine, quant: ast.Node.Quantifier, pos: usize) ?usize {
         if (!quant.greedy) return pos;
         var current = pos;
+        var snap: CaptureSnapshot = undefined;
+        const saved = snap.take(self) orelse return null;
+        defer snap.release(self);
         while (true) {
-            const saved = self.allocator.alloc(CaptureGroup, self.captures.len) catch |err| return self.failWith(err, @as(?usize, null));
-            defer self.allocator.free(saved);
             @memcpy(saved, self.captures);
 
             self.clearIterationCaptures(quant.child);
@@ -3525,9 +3578,10 @@ pub const BacktrackEngine = struct {
         var current = self.matchReverseNode(quant.child, pos) orelse return null;
         if (!quant.greedy) return current;
 
+        var snap: CaptureSnapshot = undefined;
+        const saved = snap.take(self) orelse return null;
+        defer snap.release(self);
         while (true) {
-            const saved = self.allocator.alloc(CaptureGroup, self.captures.len) catch |err| return self.failWith(err, @as(?usize, null));
-            defer self.allocator.free(saved);
             @memcpy(saved, self.captures);
 
             self.clearIterationCaptures(quant.child);
@@ -3578,8 +3632,9 @@ pub const BacktrackEngine = struct {
 
         var current = pos;
         var count: usize = 0;
-        const entry: ?[]CaptureGroup = if (min > 1 and !self.flags.ecmascript and self.hasCapturingGroup(repeat.child)) self.allocator.dupe(CaptureGroup, self.captures) catch |err| return self.failWith(err, @as(?usize, null)) else null;
-        defer if (entry) |caps| self.allocator.free(caps);
+        var entry_snap: CaptureSnapshot = undefined;
+        const entry: ?[]CaptureGroup = if (min > 1 and !self.flags.ecmascript and self.hasCapturingGroup(repeat.child)) (entry_snap.take(self) orelse return null) else null;
+        defer if (entry != null) entry_snap.release(self);
         var iter_snap: CaptureSnapshot = undefined;
         while (count < min) : (count += 1) {
             const before = iter_snap.take(self) orelse return self.failWith(error.OutOfMemory, @as(?usize, null));
@@ -3602,9 +3657,10 @@ pub const BacktrackEngine = struct {
 
         if (!repeat.greedy) return current;
 
+        var saved_snap: CaptureSnapshot = undefined;
+        const saved = saved_snap.take(self) orelse return null;
+        defer saved_snap.release(self);
         while (max == null or count < max.?) : (count += 1) {
-            const saved = self.allocator.alloc(CaptureGroup, self.captures.len) catch |err| return self.failWith(err, @as(?usize, null));
-            defer self.allocator.free(saved);
             @memcpy(saved, self.captures);
 
             self.clearIterationCaptures(repeat.child);
