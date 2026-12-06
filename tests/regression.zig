@@ -2154,3 +2154,38 @@ test "regression: requiredFactors preserves compile_flags under scoped_modes and
         try std.testing.expect(re.opt_info.anchored_end);
     }
 }
+
+test "regression: replaceAll supports $10+ and ${N}, handles OOM cleanly, and countMatchingLinesParallel handles long lines" {
+    const allocator = std.testing.allocator;
+    {
+        var re = try Regex.compile(allocator, "(a)(b)(c)(d)(e)(f)(g)(h)(i)(j)(k)");
+        defer re.deinit();
+        const r1 = try re.replaceAll(allocator, "abcdefghijk", "$10-${11}-$10");
+        defer allocator.free(r1);
+        try std.testing.expectEqualStrings("j-k-j", r1);
+    }
+    {
+        // OOM during replaceAll must not free uninitialized memory or leak.
+        var re = try Regex.compile(allocator, "(\\d+)");
+        defer re.deinit();
+        var fail_alloc = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 2 });
+        _ = re.replaceAll(fail_alloc.allocator(), "1 2 3 4 5", "[$1]") catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        };
+    }
+    {
+        // A single line longer than input.len / workers must not cause starts[w] > ends[w].
+        const big_line_len = 2 * 1024 * 1024;
+        var buf = try allocator.alloc(u8, big_line_len + 32);
+        defer allocator.free(buf);
+        @memset(buf[0..big_line_len], 'a');
+        buf[big_line_len] = '\n';
+        @memcpy(buf[big_line_len + 1 .. big_line_len + 7], "needle");
+        buf[big_line_len + 7] = '\n';
+        @memset(buf[big_line_len + 8 ..], 'b');
+
+        var re = try Regex.compile(allocator, "needle");
+        defer re.deinit();
+        try std.testing.expectEqual(@as(usize, 1), try re.countMatchingLinesParallel(buf));
+    }
+}
