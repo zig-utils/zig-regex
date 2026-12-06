@@ -327,24 +327,33 @@ pub const Optimizer = struct {
         }
     }
 
-    /// Longest common contiguous substring of `a` and `b` (brute force — literals
-    /// here are short). Returns a slice into `a`.
+    /// Longest common contiguous substring of `a` and `b` via bounded O(|a|*|b|)
+    /// rolling DP (capped at 256 bytes, stack-allocated). Returns a slice into `a`.
     fn longestCommonSubstring(a: []const u8, b: []const u8) []const u8 {
-        var best_start: usize = 0;
+        const max_len = 256;
+        const sa = a[0..@min(a.len, max_len)];
+        const sb = b[0..@min(b.len, max_len)];
+        if (sa.len == 0 or sb.len == 0) return a[0..0];
+        var dp: [max_len + 1]u16 = @splat(0);
         var best_len: usize = 0;
-        var i: usize = 0;
-        while (i < a.len) : (i += 1) {
-            var j: usize = 0;
-            while (j < b.len) : (j += 1) {
-                var k: usize = 0;
-                while (i + k < a.len and j + k < b.len and a[i + k] == b[j + k]) k += 1;
-                if (k > best_len) {
-                    best_len = k;
-                    best_start = i;
+        var best_end: usize = 0;
+        for (sa, 0..) |ca, i| {
+            var j: usize = sb.len;
+            while (j > 0) {
+                j -= 1;
+                if (ca == sb[j]) {
+                    const v = dp[j] + 1;
+                    dp[j + 1] = v;
+                    if (v > best_len) {
+                        best_len = v;
+                        best_end = i + 1;
+                    }
+                } else {
+                    dp[j + 1] = 0;
                 }
             }
         }
-        return a[best_start .. best_start + best_len];
+        return sa[best_end - best_len .. best_end];
     }
 
     /// Walk the AST recording features that disqualify the lazy DFA: position

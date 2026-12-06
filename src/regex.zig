@@ -582,6 +582,18 @@ pub const Regex = struct {
     /// Next `\bfn\b`-style match at or after `from`: a literal occurrence whose
     /// surrounding zero-width assertions all hold. Returns `{start, end}`.
     fn boundedLiteralNext(self: *const Regex, bl: BoundedLiteral, pf: LiteralPrefilter, input: []const u8, from: usize) ?[2]usize {
+        // Fast-path: a leading `\A` (or non-multiline `^`) can only match at offset 0.
+        for (bl.pre[0..bl.pre_len]) |a| {
+            if (a == .start_text or (a == .start_line and !self.flags.multiline)) {
+                if (from > 0) return null;
+                if (input.len < bl.literal.len) return null;
+                if (!std.mem.eql(u8, input[0..bl.literal.len], bl.literal)) return null;
+                if (self.anchorsHold(bl.pre[0..bl.pre_len], input, 0) and
+                    self.anchorsHold(bl.post[0..bl.post_len], input, bl.literal.len))
+                    return .{ 0, bl.literal.len };
+                return null;
+            }
+        }
         var i = from;
         while (pf.next(input, i)) |p| {
             const e = p + bl.literal.len;
@@ -761,10 +773,12 @@ pub const Regex = struct {
         if (self.opt_info.first_byte_single) |b| {
             return std.mem.indexOfScalarPos(u8, input, scan, b) orelse input.len;
         }
-        const t = self.opt_info.first_bytes.?;
-        var s = scan;
-        while (s < input.len and !t[input[s]]) s += 1;
-        return s;
+        if (self.opt_info.first_bytes) |*t| {
+            var s = scan;
+            while (s < input.len and !t[input[s]]) s += 1;
+            return s;
+        }
+        return scan;
     }
 
     /// Whether the byte-scanning `repeat_atom` fast paths may run for this
@@ -874,7 +888,9 @@ pub const Regex = struct {
     /// `Matcher`) or a fresh temporary written into `tmp` (the caller deinits it).
     fn obtainVm(self: *const Regex, reuse: ?*vm.VM, tmp: *?vm.VM) *vm.VM {
         if (reuse) |v| return v;
-        tmp.* = vm.VM.init(self.allocator, @constCast(&self.nfa), self.capture_count, self.flags);
+        if (tmp.* == null) {
+            tmp.* = vm.VM.init(self.allocator, @constCast(&self.nfa), self.capture_count, self.flags);
+        }
         return &(tmp.*.?);
     }
 
@@ -911,12 +927,9 @@ pub const Regex = struct {
     /// capture-free patterns its bounds are returned directly, otherwise the NFA
     /// runs once at the confirmed start to fill captures. Returns
     /// error.DfaOverflow to signal fallback.
-    fn findWithDfa(self: *const Regex, d: *dfa.LazyDfa, input: []const u8) dfa.Error!?Match {
-        var v: ?vm.VM = if (self.capture_count > 0)
-            vm.VM.init(self.allocator, @constCast(&self.nfa), self.capture_count, self.flags)
-        else
-            null;
-        defer if (v) |*vv| vv.deinit();
+    fn findWithDfa(self: *const Regex, d: *dfa.LazyDfa, reuse_vm: ?*vm.VM, input: []const u8) dfa.Error!?Match {
+        var tmp_vm: ?vm.VM = null;
+        defer if (tmp_vm) |*vv| vv.deinit();
 
         const pf = self.dfaPrefilterActive();
         const pref: ?LiteralPrefilter = if (self.opt_info.literal_prefix) |p| LiteralPrefilter.init(input, p) else null;
@@ -928,7 +941,8 @@ pub const Regex = struct {
             }
             const sc = try d.longestMatchFrom(input, scan);
             if (sc.end) |end| {
-                if (v) |*vv| {
+                if (self.capture_count > 0) {
+                    const vv = self.obtainVm(reuse_vm, &tmp_vm);
                     if (try vv.matchAt(input, scan)) |result| {
                         return try buildMatchWithAllocator(self.allocator, vv.allocator, input, result);
                     }
@@ -946,12 +960,9 @@ pub const Regex = struct {
     /// DFA bounds are used directly; otherwise the NFA runs once per match start
     /// to fill captures (built with `allocator`). Returns error.DfaOverflow to
     /// signal fallback (the caller frees any partial results first).
-    fn findAllWithDfa(self: *const Regex, d: *dfa.LazyDfa, allocator: std.mem.Allocator, matches: *std.ArrayList(Match), input: []const u8) dfa.Error!void {
-        var v: ?vm.VM = if (self.capture_count > 0)
-            vm.VM.init(self.allocator, @constCast(&self.nfa), self.capture_count, self.flags)
-        else
-            null;
-        defer if (v) |*vv| vv.deinit();
+    fn findAllWithDfa(self: *const Regex, d: *dfa.LazyDfa, reuse_vm: ?*vm.VM, allocator: std.mem.Allocator, matches: *std.ArrayList(Match), input: []const u8) dfa.Error!void {
+        var tmp_vm: ?vm.VM = null;
+        defer if (tmp_vm) |*vv| vv.deinit();
 
         const pf = self.dfaPrefilterActive();
         const pref: ?LiteralPrefilter = if (self.opt_info.literal_prefix) |p| LiteralPrefilter.init(input, p) else null;
@@ -972,7 +983,8 @@ pub const Regex = struct {
                 scan = self.dfaFailSkip(input, scan, sc.stop);
             }
             const end = matched_end orelse break;
-            if (v) |*vv| {
+            if (self.capture_count > 0) {
+                const vv = self.obtainVm(reuse_vm, &tmp_vm);
                 if (try vv.matchAt(input, scan)) |result| {
                     var m = try buildMatchWithAllocator(allocator, vv.allocator, input, result);
                     errdefer m.deinit(allocator);
@@ -988,11 +1000,11 @@ pub const Regex = struct {
 
     /// Required-literal fast-fail: true when a mandatory literal substring is
     /// absent, so there can be no match. Skipped under the `i` flag and when the
-    /// exact-literal path already covers the pattern. Uses the SIMD first-byte
-    /// `literalSearch`.
+    /// exact-literal or bounded-literal fast path already scans for the literal.
     fn requiredAbsent(self: *const Regex, input: []const u8) bool {
         if (self.flags.case_insensitive) return false;
         if (self.opt_info.exact_literal != null) return false;
+        if (self.bounded_literal != null) return false;
         if (self.opt_info.required_literal) |req| {
             return literalSearch(input, req, 0) == null;
         }
@@ -1395,7 +1407,7 @@ pub const Regex = struct {
             while (p < input.len) {
                 const run = unicodeRepeatRunAt(input, ura.property, p, max);
                 if (run.count >= ura.min) return true;
-                p = nextCodepointStart(input, p);
+                p = if (run.end > p) run.end else nextCodepointStart(input, p);
             }
             return false;
         };
@@ -1439,22 +1451,20 @@ pub const Regex = struct {
                 var tmp_vm: ?vm.VM = null;
                 defer if (tmp_vm) |*v| v.deinit();
                 const virtual_machine = self.obtainVm(reuse_vm, &tmp_vm);
-                // First-byte-set prefilter: skip positions that can't start a match.
-                if (self.opt_info.first_bytes) |fb| {
-                    if (!self.flags.case_insensitive) {
-                        var scan: usize = 0;
-                        while (scan < input.len) {
-                            while (scan < input.len and !fb[input[scan]]) scan += 1;
-                            if (scan >= input.len) break;
-                            if (try virtual_machine.matchAt(input, scan)) |result| {
-                                var r = result;
-                                r.deinit(virtual_machine.allocator);
-                                return true;
-                            }
-                            scan += 1;
+                // First-byte-set prefilter (already ASCII-folded under `/i`).
+                if (self.opt_info.first_bytes) |*fb| {
+                    var scan: usize = 0;
+                    while (scan < input.len) {
+                        while (scan < input.len and !fb[input[scan]]) scan += 1;
+                        if (scan >= input.len) break;
+                        if (try virtual_machine.matchAt(input, scan)) |result| {
+                            var r = result;
+                            r.deinit(virtual_machine.allocator);
+                            return true;
                         }
-                        return false;
+                        scan += 1;
                     }
+                    return false;
                 }
                 return try virtual_machine.isMatch(input);
             },
@@ -1672,7 +1682,7 @@ pub const Regex = struct {
                 if (run.count >= ura.min) {
                     return Match{ .slice = input[p..run.end], .start = p, .end = run.end };
                 }
-                p = nextCodepointStart(input, p);
+                p = if (run.end > p) run.end else nextCodepointStart(input, p);
             }
             return null;
         };
@@ -1716,7 +1726,7 @@ pub const Regex = struct {
             var tmp: ?dfa.LazyDfa = null;
             defer if (tmp) |*t| t.deinit();
             if (self.obtainDfa(reuse_dfa, &tmp)) |d| {
-                if (self.findWithDfa(d, input)) |maybe| {
+                if (self.findWithDfa(d, reuse_vm, input)) |maybe| {
                     return maybe;
                 } else |err| switch (err) {
                     error.DfaOverflow => {}, // fall back to NFA
@@ -1748,21 +1758,18 @@ pub const Regex = struct {
                     }
                 }
 
-                // First-byte-set prefilter: only attempt matches where the byte
-                // can start one. Same correctness basis as findAll/count.
-                if (self.opt_info.first_bytes) |fb| {
-                    if (!self.flags.case_insensitive) {
-                        var scan: usize = 0;
-                        while (scan < input.len) {
-                            while (scan < input.len and !fb[input[scan]]) scan += 1;
-                            if (scan >= input.len) break;
-                            if (try virtual_machine.matchAt(input, scan)) |result| {
-                                return try buildMatchWithAllocator(self.allocator, virtual_machine.allocator, input, result);
-                            }
-                            scan += 1;
+                // First-byte-set prefilter (already ASCII-folded under `/i`).
+                if (self.opt_info.first_bytes) |*fb| {
+                    var scan: usize = 0;
+                    while (scan < input.len) {
+                        while (scan < input.len and !fb[input[scan]]) scan += 1;
+                        if (scan >= input.len) break;
+                        if (try virtual_machine.matchAt(input, scan)) |result| {
+                            return try buildMatchWithAllocator(self.allocator, virtual_machine.allocator, input, result);
                         }
-                        return null;
+                        scan += 1;
                     }
+                    return null;
                 }
 
                 if (try virtual_machine.find(input)) |result| {
@@ -1840,7 +1847,7 @@ pub const Regex = struct {
                             return Match{ .slice = input[p..run.end], .start = p, .end = run.end };
                         return null;
                     }
-                    p = nextCodepointStart(input, p);
+                    p = if (run.end > p) run.end else nextCodepointStart(input, p);
                 }
                 return null;
             }
@@ -1850,7 +1857,7 @@ pub const Regex = struct {
                 if (run.count >= ura.min) {
                     return Match{ .slice = input[p..run.end], .start = p, .end = run.end };
                 }
-                p = nextCodepointStart(input, p);
+                p = if (run.end > p) run.end else nextCodepointStart(input, p);
             }
             return null;
         };
@@ -1894,19 +1901,17 @@ pub const Regex = struct {
                     }
                 }
 
-                if (self.opt_info.first_bytes) |fb| {
-                    if (!self.flags.case_insensitive) {
-                        var scan: usize = from;
-                        while (scan < input.len) {
-                            while (scan < input.len and !fb[input[scan]]) scan += 1;
-                            if (scan >= input.len) break;
-                            if (try virtual_machine.matchAt(input, scan)) |result| {
-                                return try buildMatchWithAllocator(self.allocator, virtual_machine.allocator, input, result);
-                            }
-                            scan += 1;
+                if (self.opt_info.first_bytes) |*fb| {
+                    var scan: usize = from;
+                    while (scan < input.len) {
+                        while (scan < input.len and !fb[input[scan]]) scan += 1;
+                        if (scan >= input.len) break;
+                        if (try virtual_machine.matchAt(input, scan)) |result| {
+                            return try buildMatchWithAllocator(self.allocator, virtual_machine.allocator, input, result);
                         }
-                        return null;
+                        scan += 1;
                     }
+                    return null;
                 }
 
                 var scan: usize = from;
@@ -2065,7 +2070,7 @@ pub const Regex = struct {
             var tmp: ?dfa.LazyDfa = null;
             defer if (tmp) |*t| t.deinit();
             if (self.obtainDfa(reuse_dfa, &tmp)) |d| {
-                if (self.findAllWithDfa(d, allocator, &matches, input)) |_| {
+                if (self.findAllWithDfa(d, reuse_vm, allocator, &matches, input)) |_| {
                     return matches.toOwnedSlice(allocator);
                 } else |err| switch (err) {
                     error.DfaOverflow => {
@@ -2087,11 +2092,9 @@ pub const Regex = struct {
             var tmp_vm: ?vm.VM = null;
             defer if (tmp_vm) |*v| v.deinit();
             const virtual_machine = self.obtainVm(reuse_vm, &tmp_vm);
-            // Prefilters (skipped under case-insensitive matching, where the
-            // byte-exact sets don't hold): a literal prefix is strongest; else a
-            // first-byte set rules out positions that can't start a match.
+            // Prefilters: literal prefix is case-sensitive; first_bytes is already ASCII-folded under `/i`.
             const prefix: ?[]const u8 = if (self.flags.case_insensitive) null else self.opt_info.literal_prefix;
-            const first_bytes: ?[256]bool = if (self.flags.case_insensitive or prefix != null) null else self.opt_info.first_bytes;
+            const first_bytes: ?*const [256]bool = if (prefix != null) null else if (self.opt_info.first_bytes) |*fb| fb else null;
 
             while (pos <= input.len) {
                 // Locate the next position >= pos where a match starts.
@@ -2503,7 +2506,7 @@ pub const Regex = struct {
                 defer if (tmp_vm) |*v| v.deinit();
                 const virtual_machine = self.obtainVm(reuse_vm, &tmp_vm);
                 const prefix: ?[]const u8 = if (self.flags.case_insensitive) null else self.opt_info.literal_prefix;
-                const first_bytes: ?[256]bool = if (self.flags.case_insensitive or prefix != null) null else self.opt_info.first_bytes;
+                const first_bytes: ?*const [256]bool = if (prefix != null) null else if (self.opt_info.first_bytes) |*fb| fb else null;
 
                 while (pos <= input.len) {
                     var scan = pos;
