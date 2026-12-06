@@ -45,15 +45,38 @@ pub const CharClass = struct {
         const lo = std.ascii.toLower(c);
         const up = std.ascii.toUpper(c);
         var found = false;
-        for (self.ranges) |range| {
-            if (range.contains(c) or range.contains(lo) or range.contains(up)) {
-                found = true;
-                break;
+        if (lo == up) {
+            for (self.ranges) |range| {
+                if (range.contains(c)) {
+                    found = true;
+                    break;
+                }
+            }
+        } else {
+            for (self.ranges) |range| {
+                if (range.contains(lo) or range.contains(up)) {
+                    found = true;
+                    break;
+                }
             }
         }
         return if (self.negated) !found else found;
     }
 };
+
+/// Comptime lookup table for ASCII `\w` (`[0-9A-Za-z_]`).
+pub const ascii_word_table: [256]bool = blk: {
+    var t: [256]bool = @splat(false);
+    for (0..256) |b| {
+        const c: u8 = @intCast(b);
+        t[b] = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_';
+    }
+    break :blk t;
+};
+
+pub inline fn isWordByte(c: u8) bool {
+    return ascii_word_table[c];
+}
 
 /// Regex compilation flags
 pub const CompileFlags = packed struct {

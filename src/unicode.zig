@@ -147,7 +147,20 @@ const gc_data = @import("unicode_gc_data.zig");
 /// Get the Unicode General Category for a codepoint, via a binary search over
 /// the generated `UnicodeData.txt` range table. Code points outside every
 /// listed range are unassigned (`Cn`).
+const ascii_gc_table: [128]GeneralCategory = blk: {
+    @setEvalBranchQuota(200_000);
+    var table: [128]GeneralCategory = @splat(.Cn);
+    for (gc_data.gc_ranges) |r| {
+        if (r.start >= 128) break;
+        const hi: usize = @min(@as(usize, r.end), 127);
+        var cp: usize = r.start;
+        while (cp <= hi) : (cp += 1) table[cp] = r.cat;
+    }
+    break :blk table;
+};
+
 pub fn getGeneralCategory(cp: Codepoint) GeneralCategory {
+    if (cp < 128) return ascii_gc_table[cp];
     const ranges = gc_data.gc_ranges;
     var lo: usize = 0;
     var hi: usize = ranges.len;
@@ -769,7 +782,9 @@ fn cachedRangeIndexStartEnd(ranges: []const gc_data.GcRange, idx: *usize, cp: Co
         }
     }
     if (cp > cur.end) {
-        while (i + 1 < ranges.len and cp > ranges[i].end) i += 1;
+        const limit = @min(ranges.len - 1, i + 4);
+        while (i < limit and cp > ranges[i].end) i += 1;
+        if (cp > ranges[i].end) return binaryGcRangeIndex(ranges, idx, cp);
         idx.* = i;
         const r = ranges[i];
         return if (cp >= r.start and cp <= r.end) i else null;
@@ -793,7 +808,9 @@ fn cachedRangeIndexLoHi(comptime Range: type, ranges: []const Range, idx: *usize
         }
     }
     if (cp > cur.hi) {
-        while (i + 1 < ranges.len and cp > ranges[i].hi) i += 1;
+        const limit = @min(ranges.len - 1, i + 4);
+        while (i < limit and cp > ranges[i].hi) i += 1;
+        if (cp > ranges[i].hi) return binaryLoHiRangeIndex(Range, ranges, idx, cp);
         idx.* = i;
         const r = ranges[i];
         return if (cp >= r.lo and cp <= r.hi) i else null;
