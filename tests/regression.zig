@@ -1993,3 +1993,22 @@ test "regression: dfaFailSkip does not skip matches past leading unbounded class
         try std.testing.expectEqualStrings(c.want, all[0].slice);
     }
 }
+
+test "regression: onepass nullable overlap and dot CR parity" {
+    const allocator = std.testing.allocator;
+    {
+        var re = try Regex.compile(allocator, "(a+)(b?)(a)");
+        defer re.deinit();
+        var m = (try re.find("aaa")) orelse return error.TestExpectedMatch;
+        defer m.deinit(allocator);
+        try std.testing.expectEqualStrings("aaa", m.slice);
+        try std.testing.expectEqualStrings("aa", m.captures[0]);
+        try std.testing.expectEqualStrings("", m.captures[1]);
+        try std.testing.expectEqualStrings("a", m.captures[2]);
+    }
+    {
+        var re = try Regex.compile(allocator, "(.+)");
+        defer re.deinit();
+        try std.testing.expect((try re.find("\r")) == null);
+    }
+}

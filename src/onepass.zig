@@ -155,7 +155,15 @@ const Builder = struct {
             },
             .any => {
                 var b: usize = 0;
-                while (b < 256) : (b += 1) table[b] = if (self.flags.dot_all) true else b != '\n';
+                while (b < 256) : (b += 1) {
+                    if (self.flags.dot_all) {
+                        table[b] = true;
+                    } else if (self.flags.bytes) {
+                        table[b] = b != '\n';
+                    } else {
+                        table[b] = b != '\n' and b != '\r';
+                    }
+                }
             },
             else => return false,
         }
@@ -271,14 +279,18 @@ pub fn build(allocator: std.mem.Allocator, root: *ast.Node, num_groups: usize, f
     }
 
     // Disjoint-boundary check: a variable-length atom's byte set must be disjoint
-    // from the next atom's, so greedy matching never has to give bytes back.
+    // from every reachable following atom (FIRST(segs[i+1..]), stopping after the
+    // first non-nullable segment), so greedy matching never has to give bytes back.
     for (b.segs.items, 0..) |seg, i| {
         if (!seg.variable) continue;
-        if (i + 1 >= b.segs.items.len) continue; // last atom: greedy to end is fine
-        const next = b.segs.items[i + 1];
-        var byte: usize = 0;
-        while (byte < 256) : (byte += 1) {
-            if (seg.table[byte] and next.table[byte]) return null; // overlap -> ambiguous
+        var j = i + 1;
+        while (j < b.segs.items.len) : (j += 1) {
+            const next = b.segs.items[j];
+            var byte: usize = 0;
+            while (byte < 256) : (byte += 1) {
+                if (seg.table[byte] and next.table[byte]) return null; // overlap -> ambiguous
+            }
+            if (next.min > 0) break;
         }
     }
 
@@ -363,4 +375,48 @@ test "onepass: differential vs NFA across patterns/inputs/positions" {
         }
     }
     try std.testing.expect(tested > 0);
+}
+
+test "onepass: rejects overlap across nullable intermediate segments" {
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{
+        "(a+)(b?)(a)",
+        "(\\w+)(@?)(\\w+)",
+        "(a+)(b*)(c?)(a)",
+    }) |pat| {
+        var p = try parser.Parser.init(allocator, pat);
+        var tree = try p.parse();
+        defer tree.deinit();
+        const plan = try build(allocator, tree.root, tree.capture_count, .{});
+        try std.testing.expect(plan == null);
+    }
+}
+
+test "onepass: dot excludes CR in default mode and allows CR in bytes/dot_all mode" {
+    const allocator = std.testing.allocator;
+    const pat = "(.+)(\\n)";
+    var p = try parser.Parser.init(allocator, pat);
+    var tree = try p.parse();
+    defer tree.deinit();
+
+    // Default (non-bytes) mode: `.` must not match '\r'.
+    const plan_default = (try build(allocator, tree.root, tree.capture_count, .{})) orelse return error.TestExpectedPlan;
+    defer plan_default.deinit();
+    var r0 = try plan_default.matchAt(allocator, "foo\rbar\n", 0);
+    defer if (r0) |*r| r.deinit(allocator);
+    try std.testing.expect(r0 == null);
+    var r4 = (try plan_default.matchAt(allocator, "foo\rbar\n", 4)) orelse return error.TestExpectedMatch;
+    defer r4.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 4), r4.start);
+    try std.testing.expectEqual(@as(usize, 8), r4.end);
+    try std.testing.expectEqualStrings("bar", r4.captures[0].text);
+
+    // Bytes mode: `.` matches '\r'.
+    const plan_bytes = (try build(allocator, tree.root, tree.capture_count, .{ .bytes = true })) orelse return error.TestExpectedPlan;
+    defer plan_bytes.deinit();
+    var rb = (try plan_bytes.matchAt(allocator, "foo\rbar\n", 0)) orelse return error.TestExpectedMatch;
+    defer rb.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), rb.start);
+    try std.testing.expectEqual(@as(usize, 8), rb.end);
+    try std.testing.expectEqualStrings("foo\rbar", rb.captures[0].text);
 }
