@@ -408,20 +408,21 @@ fn validate(input: []const u8) LoadError![]const u8 {
         // must be `match`.
         if (pc == n - 1 and op != .match) return error.InvalidProgram;
         switch (op) {
-            .set => if (i.a >= set_count) return error.InvalidProgram,
-            .rep => if (i.a >= set_count or (i.c != unbounded and i.b > i.c)) return error.InvalidProgram,
-            .split => if (i.a >= n or i.b >= n) return error.InvalidProgram,
-            .jmp => if (i.a >= n) return error.InvalidProgram,
-            .save => if (i.a >= slot_count) return error.InvalidProgram,
-            .backref, .close => if (@as(u64, i.a) * 3 + 2 >= slot_count) return error.InvalidProgram,
-            .assert => if (i.a > @backingInt(program.Assertion.non_word_boundary)) return error.InvalidProgram,
-            .cinit, .cstart => if (i.a >= counter_count) return error.InvalidProgram,
-            .cloop => if (i.a >= counter_count or i.d >= n or (i.c != unbounded and i.b > i.c)) return error.InvalidProgram,
-            .cnext => if (i.a >= counter_count or i.b >= n) return error.InvalidProgram,
-            .look => if (i.a >= n or i.b > i.c or i.c > max_lookbehind) return error.InvalidProgram,
-            .look_end => if (i.a >= n or insts[@as(usize, i.a) * inst_record] != @backingInt(Op.look)) return error.InvalidProgram,
-            .atomic, .match => {},
-            .atomic_end => if (i.a >= n or insts[@as(usize, i.a) * inst_record] != @backingInt(Op.atomic)) return error.InvalidProgram,
+            .set => if (i.flags != 0 or i.a >= set_count) return error.InvalidProgram,
+            .rep => if (i.flags & ~flag_lazy != 0 or i.a >= set_count or i.b == unbounded or (i.c != unbounded and i.b > i.c)) return error.InvalidProgram,
+            .split => if (i.flags != 0 or i.a >= n or i.b >= n) return error.InvalidProgram,
+            .jmp => if (i.flags != 0 or i.a >= n) return error.InvalidProgram,
+            .save => if (i.flags != 0 or i.a >= slot_count) return error.InvalidProgram,
+            .backref => if (i.flags & ~flag_fold != 0 or @as(u64, i.a) * 3 + 2 >= slot_count) return error.InvalidProgram,
+            .close => if (i.flags != 0 or @as(u64, i.a) * 3 + 2 >= slot_count) return error.InvalidProgram,
+            .assert => if (i.flags & ~flag_multiline != 0 or i.a > @backingInt(program.Assertion.non_word_boundary)) return error.InvalidProgram,
+            .cinit, .cstart => if (i.flags != 0 or i.a >= counter_count) return error.InvalidProgram,
+            .cloop => if (i.flags & ~flag_lazy != 0 or i.a >= counter_count or i.d >= n or i.b == unbounded or (i.c != unbounded and i.b > i.c)) return error.InvalidProgram,
+            .cnext => if (i.flags != 0 or i.a >= counter_count or i.b >= n) return error.InvalidProgram,
+            .look => if (i.flags & ~(flag_negate | flag_behind) != 0 or i.a >= n or i.b > i.c or i.c > max_lookbehind) return error.InvalidProgram,
+            .look_end => if (i.flags != 0 or i.a >= n or insts[@as(usize, i.a) * inst_record] != @backingInt(Op.look)) return error.InvalidProgram,
+            .atomic, .match => if (i.flags != 0) return error.InvalidProgram,
+            .atomic_end => if (i.flags != 0 or i.a >= n or insts[@as(usize, i.a) * inst_record] != @backingInt(Op.atomic)) return error.InvalidProgram,
         }
     }
     return blob;
@@ -728,7 +729,7 @@ fn lengthRange(node: *ast.Node) ?LengthRange {
                 else => unreachable,
             };
             const hi = max orelse return if (r.max == 0) LengthRange{ .min = 0, .max = 0 } else null;
-            return .{ .min = @min(r.min * min, cap), .max = @min(r.max * hi, cap) };
+            return .{ .min = @min(r.min *| min, cap), .max = @min(r.max *| hi, cap) };
         },
         .backref, .class_set, .unicode_property => return null,
     }
@@ -879,7 +880,7 @@ pub const Scratch = struct {
     owns_memory: bool,
 
     pub fn bytesNeeded(capacity: Capacity) usize {
-        return @as(usize, capacity.slots) * 8 + @as(usize, capacity.counters) * @sizeOf(Counter) + @as(usize, capacity.frames) * @sizeOf(Frame);
+        return (@as(usize, capacity.slots) *| 8) +| (@as(usize, capacity.counters) *| @sizeOf(Counter)) +| (@as(usize, capacity.frames) *| @sizeOf(Frame));
     }
 
     pub fn init(allocator: std.mem.Allocator, p: *const Program) !Scratch {
@@ -957,6 +958,7 @@ pub const Scratch = struct {
     /// The end of the match `p` finds starting exactly at `start`, or null.
     fn run(self: *Scratch, p: *const Program, input: []const u8, start: usize) MatchError!?usize {
         @memset(self.slots[0..p.slot_count], unset);
+        @memset(self.counters[0..p.counter_count], .{ .count = 0, .start = unset });
         var sp: usize = 0;
         var pc: u32 = 0;
         var pos: usize = start;
@@ -1075,7 +1077,7 @@ pub const Scratch = struct {
                 .cnext => blk: {
                     const c = &self.counters[i.a];
                     try self.push(&sp, .{ .kind = .undo_count, .a = i.a, .b = c.count, .c = 0 });
-                    c.count += 1;
+                    c.count +|= 1;
                     pc = i.b;
                     break :blk true;
                 },
