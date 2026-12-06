@@ -204,7 +204,7 @@ pub const Node = struct {
             start: usize,
             fold_mode: CaseFoldMode,
             out: *std.ArrayList(usize),
-        ) !void {
+        ) std.mem.Allocator.Error!void {
             if (self.negated) {
                 if (self.matchLongestMode(input, start, fold_mode)) |end| {
                     try out.append(allocator, end);
@@ -410,7 +410,7 @@ pub const Node = struct {
         start: usize,
         fold_mode: ClassSet.CaseFoldMode,
         out: *std.ArrayList(usize),
-    ) !void {
+    ) std.mem.Allocator.Error!void {
         switch (it) {
             .string => |s| if (matchStringItem(input, start, s, fold_mode)) |end| {
                 try out.append(allocator, end);

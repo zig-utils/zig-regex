@@ -124,7 +124,9 @@ pub const BacktrackEngine = struct {
         };
         engine.bounded_choice_repeat = engine.anyNodeMatches(root, boundedChoiceRepeatVerdict);
         if (engine.match_error) |err| return err;
-        if (!flags.ecmascript and engine.hasLookbehind(root)) {
+        const has_lb = !flags.ecmascript and engine.hasLookbehind(root);
+        if (engine.match_error) |err| return err;
+        if (has_lb) {
             engine.owns_plans = true;
             errdefer engine.freeLookbehindPlans();
             try engine.buildLookbehindPlans();
@@ -302,16 +304,15 @@ pub const BacktrackEngine = struct {
         // Loops over a body with choices are not a reason to take the whole
         // pattern there: the matchNode engine hands just the parts that need
         // it to the continuation matcher (see `continuationFirst`).
+        const use_memo = self.memoApplies();
         const capture_continuations = (self.flags.ecmascript and
             (self.hasBackreference(self.ast_root) or self.hasLazyQuantifier(self.ast_root))) or
+            (!self.flags.ecmascript and (!use_memo or allow_memo) and self.hasBackreference(self.ast_root)) or
             self.hasAtomicGroup(self.ast_root);
         // The memo keeps those loops from re-exploring failed states, which
         // plain backtracking does exponentially often (see `SearchMemo`).
         var memo: SearchMemo = .{};
         defer memo.deinit(self.allocator);
-        // Only a loop over a body with choices can re-explore states; other
-        // continuation patterns (a lazy scan) keep the matcher's own memory.
-        const use_memo = self.memoApplies();
         // Without the memo the continuation matcher is exponential where this
         // engine is not, so a search the memo has outgrown keeps 0.5.2's
         // matching here, its loops included (`findFromWithPrefix`).
@@ -864,15 +865,46 @@ pub const BacktrackEngine = struct {
                         },
                         .lookahead, .lookbehind => {
                             const assertion = if (node.node_type == .lookahead) node.data.lookahead else node.data.lookbehind;
-                            const saved = if (!assertion.positive) try allocator.dupe(CaptureGroup, self.captures) else null;
+                            const saved = if (!assertion.positive) try snapshotCaptures(allocator, &retired_captures, self.captures) else null;
                             // Assertions are atomic: later failure cannot resume an
                             // alternative inside an already successful assertion.
                             const matched = if (node.node_type == .lookbehind)
                                 (if (try self.forwardLookbehind(assertion.child, position)) |forward| forward else (try self.matchWithContinuations(assertion.child, position, true, .{ .assertion = !assertion.child.facts.capturing_group })) != null)
                             else
                                 (try self.matchWithContinuations(assertion.child, position, false, .{ .assertion = !assertion.child.facts.capturing_group })) != null;
-                            if (saved) |caps| @memcpy(self.captures, caps);
+                            if (saved) |caps| {
+                                @memcpy(self.captures, caps);
+                                try retired_captures.append(allocator, caps);
+                            }
                             failed = matched != assertion.positive;
+                        },
+                        .class_set => {
+                            const set = node.data.class_set;
+                            if (!reverse and set.hasStrings()) {
+                                var ends: std.ArrayList(usize) = .empty;
+                                defer ends.deinit(self.allocator);
+                                try set.collectMatchEndsMode(self.allocator, self.input, position, self.classSetCaseFoldMode(), &ends);
+                                if (ends.items.len == 0) {
+                                    failed = true;
+                                } else {
+                                    var k = ends.items.len;
+                                    while (k > 1) {
+                                        k -= 1;
+                                        if (self.memo != null and choices.items.len >= self.choiceBudget()) return error.MemoExhausted;
+                                        try choices.append(self.allocator, .{
+                                            .head = ContinuationPool.share(head),
+                                            .position = ends.items[k],
+                                            .flags = self.flags,
+                                            .captures = try snapshotCaptures(allocator, &retired_captures, self.captures),
+                                            .path_len = path.items.len,
+                                        });
+                                    }
+                                    position = ends.items[0];
+                                }
+                            } else {
+                                const end = if (reverse) self.matchReverseClassSet(set, position) else self.matchClassSet(set, position);
+                                if (end) |next| position = next else failed = true;
+                            }
                         },
                         else => {
                             const end = if (reverse) self.matchReverseNode(node, position) else self.matchNode(node, position);
@@ -1024,8 +1056,10 @@ pub const BacktrackEngine = struct {
 
     /// Check if a node can match empty string
     pub fn canMatchEmpty(self: *BacktrackEngine, node: *ast.Node) bool {
+        if (node.facts.known) return node.facts.nullable;
         return switch (node.node_type) {
-            .literal, .any, .char_class, .backref, .unicode_property, .class_set => false,
+            .literal, .any, .char_class, .backref, .unicode_property => false,
+            .class_set => node.data.class_set.canMatchEmpty(),
             .empty, .anchor, .lookahead, .lookbehind => true,
             .concat => self.canMatchEmpty(node.data.concat.left) and self.canMatchEmpty(node.data.concat.right),
             .alternation => self.canMatchEmpty(node.data.alternation.left) or self.canMatchEmpty(node.data.alternation.right),
@@ -1223,6 +1257,10 @@ pub const BacktrackEngine = struct {
             // 31,000-element sequence to one native frame (#23); only nesting
             // inside an element recurses, and the stack is touched at all only
             // for a left-leaning spine.
+            var saved_snap: CaptureSnapshot = undefined;
+            const saved_caps = if (self.captures.len > 0) (saved_snap.take(self) orelse return null) else null;
+            defer if (saved_caps != null) saved_snap.release(self);
+
             var pending: std.ArrayList(*ast.Node) = .empty;
             defer pending.deinit(self.allocator);
             var current_pos = pos;
@@ -1230,11 +1268,17 @@ pub const BacktrackEngine = struct {
             var tail: ?*ast.Node = concat.right;
             while (true) {
                 if (element.node_type == .concat) {
-                    pending.append(self.allocator, element.data.concat.right) catch |err| return self.failWith(err, @as(?usize, null));
+                    pending.append(self.allocator, element.data.concat.right) catch |err| {
+                        if (saved_caps) |caps| @memcpy(self.captures, caps);
+                        return self.failWith(err, @as(?usize, null));
+                    };
                     element = element.data.concat.left;
                     continue;
                 }
-                current_pos = self.matchNode(element, current_pos) orelse return null;
+                current_pos = self.matchNode(element, current_pos) orelse {
+                    if (saved_caps) |caps| @memcpy(self.captures, caps);
+                    return null;
+                };
                 if (pending.pop()) |deferred| {
                     element = deferred;
                     continue;
@@ -1248,12 +1292,14 @@ pub const BacktrackEngine = struct {
     /// Match a node from pos, constrained to end at exactly target_end.
     /// Sets captures correctly for groups along the way.
     fn matchNodeConstrained(self: *BacktrackEngine, node: *ast.Node, pos: usize, target_end: usize) bool {
+        self.step_count += 1;
+        if (self.match_error != null or self.step_count > self.max_steps) return false;
         switch (node.node_type) {
             .literal => return if (self.matchLiteral(node.data.literal, pos)) |end| end == target_end else false,
             .any => return if (self.matchAny(pos)) |end| end == target_end else false,
             .char_class => return if (self.matchCharClass(node.data.char_class, pos)) |end| end == target_end else false,
             .unicode_property => return if (self.matchUnicodeProperty(node.data.unicode_property, pos)) |end| end == target_end else false,
-            .class_set => return if (self.matchClassSet(node.data.class_set, pos)) |end| end == target_end else false,
+            .class_set => return node.data.class_set.containsMatch(self.input, pos, target_end, self.classSetCaseFoldMode()),
             .anchor => return if (self.matchAnchor(node.data.anchor, pos)) |end| end == target_end else false,
             .empty => return pos == target_end,
             .group => {
@@ -1440,7 +1486,18 @@ pub const BacktrackEngine = struct {
     /// once no iteration is still required (`(a??){2}b` on `ab` makes the
     /// first copy empty and captures `a`). A greedy loop tries one more
     /// iteration before stopping, a lazy one stops first.
+    fn capturesEqual(a: []const CaptureGroup, b: []const CaptureGroup) bool {
+        if (a.len != b.len) return false;
+        for (a, b) |x, y| {
+            if (x.matched != y.matched) return false;
+            if (x.matched and (x.start != y.start or x.end != y.end)) return false;
+        }
+        return true;
+    }
+
     fn matchRepeatedChildConstrainedPcre(self: *BacktrackEngine, child: *ast.Node, pos: usize, target_end: usize, count: usize, min: usize, max: ?usize, greedy: bool) bool {
+        self.step_count += 1;
+        if (self.match_error != null or self.step_count > self.max_steps) return false;
         if (pos > target_end) return false;
         const can_stop = count >= min and pos == target_end;
         if (can_stop and !greedy) return true;
@@ -1455,10 +1512,25 @@ pub const BacktrackEngine = struct {
                 if (end < pos or end > target_end) continue;
                 @memcpy(self.captures, caps);
                 if (!self.matchNodeConstrained(child, pos, end)) continue;
-                if (end == pos and max == null and count + 1 >= min) {
-                    // An unbounded loop ends at an empty iteration.
-                    if (pos == target_end) return true;
-                    continue;
+                if (end == pos) {
+                    if (max == null and count + 1 >= min) {
+                        // An unbounded loop ends at an empty iteration.
+                        if (pos == target_end) return true;
+                        continue;
+                    }
+                    if (capturesEqual(self.captures, caps)) {
+                        // A no-op empty iteration repeats identically: if already at
+                        // `target_end` all remaining required copies succeed; if the
+                        // body has no consuming ending it can never reach `target_end`.
+                        if (pos == target_end) return true;
+                        if (ends.items.len == 1) return false;
+                        // Avoid recursing min times on empty-first choices like `(?:){9e15}`.
+                        if (count + 1 < min and max == null) {
+                            if (self.matchRepeatedChildConstrainedPcre(child, end, target_end, min, min, max, greedy)) return true;
+                            if (self.match_error != null) return false;
+                            continue;
+                        }
+                    }
                 }
                 if (self.matchRepeatedChildConstrainedPcre(child, end, target_end, count + 1, min, max, greedy)) return true;
                 if (self.match_error != null) return false;
@@ -1470,11 +1542,18 @@ pub const BacktrackEngine = struct {
 
     fn matchRepeatedChildConstrained(self: *BacktrackEngine, child: *ast.Node, pos: usize, target_end: usize, count: usize, min: usize, max: ?usize, greedy: bool) bool {
         if (!self.flags.ecmascript) return self.matchRepeatedChildConstrainedPcre(child, pos, target_end, count, min, max, greedy);
+        self.step_count += 1;
+        if (self.match_error != null or self.step_count > self.max_steps) return false;
         if (count >= min and pos == target_end) return true;
         if (pos == target_end) {
+            var saved_empty: CaptureSnapshot = undefined;
+            const before = saved_empty.take(self) orelse return false;
+            defer saved_empty.release(self);
             var n = count;
             while (n < min) : (n += 1) {
+                if (self.match_error != null or self.step_count > self.max_steps) return false;
                 if (!self.matchNodeConstrained(child, pos, target_end)) return false;
+                if (capturesEqual(self.captures, before)) break;
             }
             return true;
         }
@@ -1597,7 +1676,8 @@ pub const BacktrackEngine = struct {
             else => anyChild(kids, "choice_loop"),
         };
         facts.nullable = switch (node.node_type) {
-            .literal, .any, .char_class, .unicode_property, .class_set => false,
+            .literal, .any, .char_class, .unicode_property => false,
+            .class_set => node.data.class_set.canMatchEmpty(),
             .star, .optional, .anchor, .lookahead, .lookbehind, .backref, .empty => true,
             .plus => node.data.plus.child.facts.nullable,
             .repeat => node.data.repeat.bounds.min == 0 or node.data.repeat.child.facts.nullable,
@@ -1702,6 +1782,7 @@ pub const BacktrackEngine = struct {
     fn alternationVerdict(n: *ast.Node) NodeVerdict {
         return switch (n.node_type) {
             .alternation => .matched,
+            .class_set => if (n.data.class_set.hasStrings()) .matched else .skip,
             .concat, .group, .star, .plus, .optional, .repeat, .lookahead, .lookbehind => .descend,
             else => .skip,
         };
@@ -1965,8 +2046,7 @@ pub const BacktrackEngine = struct {
                     // Greedy: try maximal first
                     try self.collectGreedyStarMatches(quant.child, first_match, positions);
                 } else {
-                    // Lazy: try minimal (one match) first, then more
-                    try positions.append(self.allocator, first_match);
+                    // Lazy: try minimal (one match) first, then more (collectLazyStarMatches includes first_match)
                     try self.collectLazyStarMatches(quant.child, first_match, positions);
                 }
             },
@@ -2105,6 +2185,13 @@ pub const BacktrackEngine = struct {
                 // Collect from both branches
                 try self.collectAllMatches(node.data.alternation.left, pos, positions);
                 try self.collectAllMatches(node.data.alternation.right, pos, positions);
+            },
+            .class_set => {
+                if (node.data.class_set.hasStrings()) {
+                    try node.data.class_set.collectMatchEndsMode(self.allocator, self.input, pos, self.classSetCaseFoldMode(), positions);
+                } else if (self.matchClassSet(node.data.class_set, pos)) |end| {
+                    try positions.append(self.allocator, end);
+                }
             },
             else => {
                 // For non-quantifiers, there's only one possible match
@@ -2468,9 +2555,17 @@ pub const BacktrackEngine = struct {
         // Match minimum required times
         var current_pos = pos;
         var i: usize = 0;
+        var iter_snap: CaptureSnapshot = undefined;
         while (i < min) : (i += 1) {
+            const before = iter_snap.take(self) orelse return error.OutOfMemory;
+            defer iter_snap.release(self);
             self.clearIterationCaptures(repeat.child);
-            current_pos = self.matchNode(repeat.child, current_pos) orelse return;
+            const next_pos = self.matchNode(repeat.child, current_pos) orelse return;
+            if (next_pos == current_pos and capturesEqual(self.captures, before)) {
+                i = min;
+                break;
+            }
+            current_pos = next_pos;
         }
 
         // Collect all positions from min to max (or unbounded)
@@ -2512,9 +2607,17 @@ pub const BacktrackEngine = struct {
         // Match minimum required times
         var current_pos = pos;
         var i: usize = 0;
+        var iter_snap: CaptureSnapshot = undefined;
         while (i < min) : (i += 1) {
+            const before = iter_snap.take(self) orelse return error.OutOfMemory;
+            defer iter_snap.release(self);
             self.clearIterationCaptures(repeat.child);
-            current_pos = self.matchNode(repeat.child, current_pos) orelse return;
+            const next_pos = self.matchNode(repeat.child, current_pos) orelse return;
+            if (next_pos == current_pos and capturesEqual(self.captures, before)) {
+                i = min;
+                break;
+            }
+            current_pos = next_pos;
         }
 
         // Return positions from min to max (lazy: shortest first)
@@ -2620,10 +2723,14 @@ pub const BacktrackEngine = struct {
 
     fn matchOptional(self: *BacktrackEngine, quant: ast.Node.Quantifier, pos: usize) ?usize {
         if (quant.greedy) {
+            var saved: CaptureSnapshot = undefined;
+            const caps = if (self.hasCapturingGroup(quant.child)) (saved.take(self) orelse return null) else null;
+            defer if (caps != null) saved.release(self);
             // Greedy: try to match first
             if (self.matchNode(quant.child, pos)) |end| {
                 return end;
             }
+            if (caps) |c| @memcpy(self.captures, c);
             return pos; // Or match zero
         } else {
             // Lazy: match zero first
@@ -2660,12 +2767,20 @@ pub const BacktrackEngine = struct {
         var i: usize = 0;
         const entry: ?[]CaptureGroup = if (min > 1 and !self.flags.ecmascript and self.hasCapturingGroup(repeat.child)) self.allocator.dupe(CaptureGroup, self.captures) catch |err| return self.failWith(err, @as(?usize, null)) else null;
         defer if (entry) |caps| self.allocator.free(caps);
+        var iter_snap: CaptureSnapshot = undefined;
         while (i < min) : (i += 1) {
+            const before = iter_snap.take(self) orelse return self.failWith(error.OutOfMemory, @as(?usize, null));
+            defer iter_snap.release(self);
             self.clearIterationCaptures(repeat.child);
-            current_pos = self.matchNode(repeat.child, current_pos) orelse {
+            const next_pos = self.matchNode(repeat.child, current_pos) orelse {
                 if (entry) |caps| @memcpy(self.captures, caps);
                 return null;
             };
+            if (next_pos == current_pos and capturesEqual(self.captures, before)) {
+                i = min;
+                break;
+            }
+            current_pos = next_pos;
         }
 
         // If no max, behave like star after minimum
@@ -2706,7 +2821,7 @@ pub const BacktrackEngine = struct {
         if (pos >= self.input.len) return null;
         if (self.flags.unicode and isUtf8Continuation(self.input[pos])) return null;
 
-        if (self.flags.unicode and self.flags.case_insensitive and isAsciiWordClass(char_class)) {
+        if ((self.flags.unicode or self.flags.unicode_sets) and self.flags.case_insensitive and isAsciiWordClass(char_class)) {
             const dec = unicode_mod.decodeUtf8Lenient(self.input[pos..]) orelse return null;
             const word = self.isEcmaWordCodepoint(dec.codepoint);
             return if (word != char_class.negated) pos + dec.len else null;
@@ -2718,7 +2833,13 @@ pub const BacktrackEngine = struct {
         else
             char_class.matches(c);
 
-        return if (matches) pos + 1 else null;
+        if (!matches) return null;
+        if (!self.flags.bytes and char_class.negated and c >= 0x80) {
+            if (unicode_mod.decodeUtf8Lenient(self.input[pos..])) |dec| {
+                return pos + dec.len;
+            }
+        }
+        return pos + 1;
     }
 
     /// A `/v` set-notation class: decode the code point at `pos` and test
@@ -2829,13 +2950,12 @@ pub const BacktrackEngine = struct {
     }
 
     fn matchLookahead(self: *BacktrackEngine, assertion: ast.Node.Assertion, pos: usize) ?usize {
-        // A negative lookahead leaves no captures behind in PCRE. Without the
-        // per-iteration clears, a loop in its body could leave some.
-        const saved: ?[]CaptureGroup = if (assertion.positive or self.flags.ecmascript) null else self.allocator.dupe(CaptureGroup, self.captures) catch |err| return self.failWith(err, @as(?usize, null));
-        defer if (saved) |caps| {
-            @memcpy(self.captures, caps);
-            self.allocator.free(caps);
-        };
+        // Negative lookaheads always leave captures unchanged, and failed
+        // positive lookaheads must not leak partial captures.
+        var saved: CaptureSnapshot = undefined;
+        const entry = if (self.captures.len > 0) (saved.take(self) orelse return null) else null;
+        defer if (entry != null) saved.release(self);
+
         // Lookahead: test if pattern matches at current position without consuming input
         const matches = if (self.hybrid and assertion.child.facts.choice_loop)
             self.continuationAssertion(assertion.child, pos, false)
@@ -2845,6 +2965,9 @@ pub const BacktrackEngine = struct {
         // For positive lookahead (?=...), return pos if matched
         // For negative lookahead (?!...), return pos if NOT matched
         const success = if (assertion.positive) matches else !matches;
+        if (!assertion.positive or !success) {
+            if (entry) |caps| @memcpy(self.captures, caps);
+        }
         return if (success) pos else null;
     }
 
@@ -2920,7 +3043,11 @@ pub const BacktrackEngine = struct {
                 var start = furthest;
                 while (start <= nearest) : (start += 1) {
                     @memcpy(self.captures, entry);
-                    if (self.matchNodeConstrained(branch.node, start, pos)) return true;
+                    const hit = if (branch.backref)
+                        (try self.matchWithContinuations(branch.node, start, false, .{ .target = pos })) != null
+                    else
+                        self.matchNodeConstrained(branch.node, start, pos);
+                    if (hit) return true;
                     if (self.match_error) |err| return err;
                 }
                 continue;
@@ -2937,7 +3064,11 @@ pub const BacktrackEngine = struct {
                 const start = furthest + bit;
                 if (start > nearest) break;
                 @memcpy(self.captures, entry);
-                if (self.matchNodeConstrained(branch.node, start, pos)) return true;
+                const hit = if (branch.backref)
+                    (try self.matchWithContinuations(branch.node, start, false, .{ .target = pos })) != null
+                else
+                    self.matchNodeConstrained(branch.node, start, pos);
+                if (hit) return true;
                 if (self.match_error) |err| return err;
             }
         }
@@ -2956,7 +3087,8 @@ pub const BacktrackEngine = struct {
     /// one that does: `forwardLookbehind` checks each forwards.
     fn reachingStarts(self: *BacktrackEngine, node: *ast.Node, ends: LookbehindWindow, lo: usize, size: usize) LookbehindWindow {
         var out = LookbehindWindow.empty;
-        if (self.match_error != null) return out;
+        self.step_count += 1;
+        if (self.match_error != null or self.step_count > self.max_steps) return out;
         switch (node.node_type) {
             .literal, .any, .char_class, .unicode_property, .class_set => {
                 const widest: usize = if (node.node_type == .literal or self.flags.bytes) 1 else 4;
@@ -2982,7 +3114,11 @@ pub const BacktrackEngine = struct {
                     while (width <= range.max and width <= bit) : (width += 1) out.set(bit - width);
                 }
             },
-            .group => return self.reachingStarts(node.data.group.child, ends, lo, size),
+            .group => {
+                const saved_flags = self.enterGroupFlags(node.data.group);
+                defer self.flags = saved_flags;
+                return self.reachingStarts(node.data.group.child, ends, lo, size);
+            },
             .concat => return self.reachingStarts(node.data.concat.left, self.reachingStarts(node.data.concat.right, ends, lo, size), lo, size),
             .alternation => {
                 out = self.reachingStarts(node.data.alternation.left, ends, lo, size);
@@ -3000,13 +3136,15 @@ pub const BacktrackEngine = struct {
                 var current = ends;
                 var count: usize = 0;
                 while (max == null or count < max.?) {
-                    if (self.match_error != null) break;
+                    if (self.match_error != null or self.step_count > self.max_steps) break;
+                    const prev = current;
                     current = self.reachingStarts(child, current, lo, size);
                     count += 1;
                     if (current.count() == 0) break;
+                    if (count < min and current.eql(prev)) {
+                        count = min;
+                    }
                     if (count >= min) {
-                        // Past the minimum, a pass that adds nothing new
-                        // cannot add anything later either.
                         const before = out.count();
                         out.setUnion(current);
                         if (out.count() == before) break;
@@ -3166,10 +3304,10 @@ pub const BacktrackEngine = struct {
     }
 
     /// Whether the continuation matcher's loops follow PCRE's rules for empty
-    /// iterations and captures: in the pieces of a PCRE-style pattern this
-    /// engine hands it (`hybrid`). A pattern it runs whole keeps ECMAScript's.
+    /// iterations and captures: true in PCRE mode (`!ecmascript`), whether run
+    /// whole (atomic groups, PCRE backrefs) or piece-by-piece (`hybrid`).
     fn pcreLoops(self: *const BacktrackEngine) bool {
-        return self.hybrid and !self.flags.ecmascript;
+        return !self.flags.ecmascript;
     }
 
     /// A repeat with a min of 2 or more whose iterations can end in more than
@@ -3407,7 +3545,12 @@ pub const BacktrackEngine = struct {
 
     fn matchReverseOptional(self: *BacktrackEngine, quant: ast.Node.Quantifier, pos: usize) ?usize {
         if (!quant.greedy) return pos;
-        return self.matchReverseNode(quant.child, pos) orelse pos;
+        var saved: CaptureSnapshot = undefined;
+        const caps = if (self.hasCapturingGroup(quant.child)) (saved.take(self) orelse return null) else null;
+        defer if (caps != null) saved.release(self);
+        if (self.matchReverseNode(quant.child, pos)) |start| return start;
+        if (caps) |c| @memcpy(self.captures, c);
+        return pos;
     }
 
     fn matchReverseRepeat(self: *BacktrackEngine, repeat: ast.Node.Repeat, pos: usize) ?usize {
@@ -3436,7 +3579,10 @@ pub const BacktrackEngine = struct {
         var count: usize = 0;
         const entry: ?[]CaptureGroup = if (min > 1 and !self.flags.ecmascript and self.hasCapturingGroup(repeat.child)) self.allocator.dupe(CaptureGroup, self.captures) catch |err| return self.failWith(err, @as(?usize, null)) else null;
         defer if (entry) |caps| self.allocator.free(caps);
+        var iter_snap: CaptureSnapshot = undefined;
         while (count < min) : (count += 1) {
+            const before = iter_snap.take(self) orelse return self.failWith(error.OutOfMemory, @as(?usize, null));
+            defer iter_snap.release(self);
             self.clearIterationCaptures(repeat.child);
             const next = self.matchReverseNode(repeat.child, current) orelse {
                 if (entry) |caps| @memcpy(self.captures, caps);
@@ -3445,6 +3591,10 @@ pub const BacktrackEngine = struct {
             if (next > current) {
                 if (entry) |caps| @memcpy(self.captures, caps);
                 return null;
+            }
+            if (next == current and capturesEqual(self.captures, before)) {
+                count = min;
+                break;
             }
             current = next;
         }
@@ -3471,6 +3621,8 @@ pub const BacktrackEngine = struct {
     }
 
     fn matchReverseNodeConstrained(self: *BacktrackEngine, node: *ast.Node, pos: usize, target_start: usize) bool {
+        self.step_count += 1;
+        if (self.match_error != null or self.step_count > self.max_steps) return false;
         if (node.node_type == .repeat and self.boundedRepeatHasChoices(node.data.repeat)) {
             return self.matchBoundedRepeatConstrained(node.data.repeat, pos, target_start, true);
         }
@@ -3489,7 +3641,7 @@ pub const BacktrackEngine = struct {
             .any => return if (self.matchReverseAny(pos)) |start| start == target_start else false,
             .char_class => return if (self.matchReverseCharClass(node.data.char_class, pos)) |start| start == target_start else false,
             .unicode_property => return if (self.matchReverseUnicodeProperty(node.data.unicode_property, pos)) |start| start == target_start else false,
-            .class_set => return if (self.matchReverseClassSet(node.data.class_set, pos)) |start| start == target_start else false,
+            .class_set => return node.data.class_set.containsMatch(self.input, target_start, pos, self.classSetCaseFoldMode()),
             .anchor => return if (self.matchAnchor(node.data.anchor, pos)) |start| start == target_start else false,
             .empty => return pos == target_start,
             .group => {
@@ -3808,12 +3960,20 @@ pub const BacktrackEngine = struct {
     fn matchReverseCharClass(self: *BacktrackEngine, char_class: common.CharClass, pos: usize) ?usize {
         if (pos == 0) return null;
 
-        if (self.flags.unicode and self.flags.case_insensitive and isAsciiWordClass(char_class)) {
+        if ((self.flags.unicode or self.flags.unicode_sets) and self.flags.case_insensitive and isAsciiWordClass(char_class)) {
             const start = self.previousCodepointStart(pos) orelse return null;
             const dec = unicode_mod.decodeUtf8Lenient(self.input[start..]) orelse return null;
             if (start + dec.len != pos) return null;
             const word = self.isEcmaWordCodepoint(dec.codepoint);
             return if (word != char_class.negated) start else null;
+        }
+
+        if (!self.flags.bytes and char_class.negated and self.input[pos - 1] >= 0x80) {
+            if (self.previousCodepointStart(pos)) |start| {
+                const c = self.input[start];
+                const matches = if (self.flags.case_insensitive) char_class.matchesCI(c) else char_class.matches(c);
+                return if (matches) start else null;
+            }
         }
 
         const start = pos - 1;
@@ -3835,37 +3995,36 @@ pub const BacktrackEngine = struct {
 
     fn matchesUnicodeProperty(self: *BacktrackEngine, up: ast.Node.UnicodeProp, cp: u21) bool {
         if (!self.flags.case_insensitive) {
-            const matched = unicode_mod.matchesSpec(cp, up.spec);
-            return matched != up.negated;
+            return unicode_mod.matchesSpec(cp, up.spec) != up.negated;
         }
 
-        if (up.negated) {
-            return !unicode_mod.matchesSpec(canonicalizeForPropertyComplement(cp), up.spec);
+        var eq_buf: [4]u21 = undefined;
+        const mode: ast.Node.ClassSet.CaseFoldMode = if (self.flags.unicode or self.flags.unicode_sets) .unicode else .legacy;
+        const eq_class = ast.Node.foldEquivalenceClass(cp, mode, &eq_buf);
+        if (up.negated and self.flags.unicode_sets) {
+            for (eq_class) |cand| {
+                if (unicode_mod.matchesSpec(cand, up.spec)) return false;
+            }
+            return true;
         }
-
-        if (unicode_mod.matchesSpec(cp, up.spec)) return true;
-        return unicode_mod.matchesSpec(asciiSwapCase(cp), up.spec);
-    }
-
-    fn asciiSwapCase(cp: u21) u21 {
-        if (cp >= 'a' and cp <= 'z') return cp - ('a' - 'A');
-        if (cp >= 'A' and cp <= 'Z') return cp + ('a' - 'A');
-        return cp;
-    }
-
-    fn canonicalizeForPropertyComplement(cp: u21) u21 {
-        if (cp >= 'A' and cp <= 'Z') return cp + ('a' - 'A');
-        if (cp == 0x212A) return 'k';
-        if (cp == 0x017F) return 's';
-        return cp;
+        for (eq_class) |cand| {
+            if (unicode_mod.matchesSpec(cand, up.spec) != up.negated) return true;
+        }
+        return false;
     }
 
     fn matchReverseClassSet(self: *BacktrackEngine, set: *ast.Node.ClassSet, pos: usize) ?usize {
+        const mode = self.classSetCaseFoldMode();
+        if (!set.hasStrings()) {
+            const start = self.previousCodepointStart(pos) orelse return null;
+            return if (set.containsMatch(self.input, start, pos, mode)) start else null;
+        }
         var start: usize = 0;
-        while (start < pos) : (start += 1) {
-            if (set.matchLongestMode(self.input, start, self.classSetCaseFoldMode())) |end| {
-                if (end == pos) return start;
-            }
+        const limit = if (set.canMatchEmpty()) pos + 1 else pos;
+        while (start < limit) : (start += 1) {
+            self.step_count += 1;
+            if (self.step_count > self.max_steps) return null;
+            if (set.containsMatch(self.input, start, pos, mode)) return start;
         }
         return null;
     }
@@ -3987,7 +4146,7 @@ pub const BacktrackEngine = struct {
     }
 
     fn matchCaptureTextReverse(self: *BacktrackEngine, capture: CaptureGroup, pos: usize) ?usize {
-        if (self.flags.case_insensitive and self.flags.ecmascript) return self.matchCaptureTextCanonicalReverse(capture, pos);
+        if (self.flags.case_insensitive and (self.flags.ecmascript or self.flags.unicode or self.flags.unicode_sets)) return self.matchCaptureTextCanonicalReverse(capture, pos);
         const captured_text = self.input[capture.start..capture.end];
         if (captured_text.len > pos) return null;
         const start = pos - captured_text.len;
@@ -4003,50 +4162,21 @@ pub const BacktrackEngine = struct {
         return if (std.mem.eql(u8, captured_text, text_to_match)) start else null;
     }
 
-    fn matchNamedBackreferenceReverse(self: *BacktrackEngine, node: *ast.Node, name: []const u8, pos: usize) ?usize {
+    fn matchNamedBackreferenceReverse(self: *BacktrackEngine, _: *ast.Node, name: []const u8, pos: usize) ?usize {
         var found_name = false;
         var found_participating = false;
-        if (self.matchNamedBackreferenceParticipatingReverse(node, name, pos, &found_name, &found_participating)) |start| return start;
-        return if (found_name and !found_participating) self.unsetBackreference(pos) else null;
-    }
-
-    fn matchNamedBackreferenceParticipatingReverse(self: *BacktrackEngine, node: *ast.Node, name: []const u8, pos: usize, found_name: *bool, found_participating: *bool) ?usize {
-        // PCRE keeps captures across iterations, so several groups sharing the
-        // name can be set at once; PCRE2 refers to the lowest-numbered set one.
-        // Groups are numbered in this walk's pre-order. In ECMAScript at most
-        // one of them participates.
-        if (!self.flags.ecmascript and found_participating.*) return null;
-        switch (node.node_type) {
-            .group => {
-                const group = node.data.group;
-                if (group.name) |group_name| {
-                    if (std.mem.eql(u8, group_name, name)) {
-                        found_name.* = true;
-                        if (group.capture_index) |index| {
-                            if (index > 0 and index <= self.captures.len and self.captures[index - 1].matched)
-                                found_participating.* = true;
-                            if (self.matchPresentCaptureBackreferenceReverse(index, pos)) |start| return start;
-                        }
-                    }
-                }
-                return self.matchNamedBackreferenceParticipatingReverse(group.child, name, pos, found_name, found_participating);
-            },
-            .concat => {
-                if (self.matchNamedBackreferenceParticipatingReverse(node.data.concat.left, name, pos, found_name, found_participating)) |start| return start;
-                return self.matchNamedBackreferenceParticipatingReverse(node.data.concat.right, name, pos, found_name, found_participating);
-            },
-            .alternation => {
-                if (self.matchNamedBackreferenceParticipatingReverse(node.data.alternation.left, name, pos, found_name, found_participating)) |start| return start;
-                return self.matchNamedBackreferenceParticipatingReverse(node.data.alternation.right, name, pos, found_name, found_participating);
-            },
-            .star => return self.matchNamedBackreferenceParticipatingReverse(node.data.star.child, name, pos, found_name, found_participating),
-            .plus => return self.matchNamedBackreferenceParticipatingReverse(node.data.plus.child, name, pos, found_name, found_participating),
-            .optional => return self.matchNamedBackreferenceParticipatingReverse(node.data.optional.child, name, pos, found_name, found_participating),
-            .repeat => return self.matchNamedBackreferenceParticipatingReverse(node.data.repeat.child, name, pos, found_name, found_participating),
-            .lookahead => return self.matchNamedBackreferenceParticipatingReverse(node.data.lookahead.child, name, pos, found_name, found_participating),
-            .lookbehind => return self.matchNamedBackreferenceParticipatingReverse(node.data.lookbehind.child, name, pos, found_name, found_participating),
-            else => return null,
+        for (self.group_nodes[1..], 1..) |maybe_node, index| {
+            const n = maybe_node orelse continue;
+            const group_name = n.data.group.name orelse continue;
+            if (!std.mem.eql(u8, group_name, name)) continue;
+            found_name = true;
+            if (index <= self.captures.len and self.captures[index - 1].matched) {
+                found_participating = true;
+                if (self.matchPresentCaptureBackreferenceReverse(index, pos)) |start| return start;
+                if (!self.flags.ecmascript) return null;
+            }
         }
+        return if (found_name and !found_participating) self.unsetBackreference(pos) else null;
     }
 
     fn isAsciiWordClass(char_class: common.CharClass) bool {
@@ -4094,7 +4224,7 @@ pub const BacktrackEngine = struct {
     }
 
     fn matchCaptureText(self: *BacktrackEngine, capture: CaptureGroup, pos: usize) ?usize {
-        if (self.flags.case_insensitive and self.flags.ecmascript) return self.matchCaptureTextCanonical(capture, pos);
+        if (self.flags.case_insensitive and (self.flags.ecmascript or self.flags.unicode or self.flags.unicode_sets)) return self.matchCaptureTextCanonical(capture, pos);
         // Get the captured text
         const captured_text = self.input[capture.start..capture.end];
 
@@ -4122,50 +4252,21 @@ pub const BacktrackEngine = struct {
         return null;
     }
 
-    fn matchNamedBackreference(self: *BacktrackEngine, node: *ast.Node, name: []const u8, pos: usize) ?usize {
+    fn matchNamedBackreference(self: *BacktrackEngine, _: *ast.Node, name: []const u8, pos: usize) ?usize {
         var found_name = false;
         var found_participating = false;
-        if (self.matchNamedBackreferenceParticipating(node, name, pos, &found_name, &found_participating)) |end| return end;
-        return if (found_name and !found_participating) self.unsetBackreference(pos) else null;
-    }
-
-    fn matchNamedBackreferenceParticipating(self: *BacktrackEngine, node: *ast.Node, name: []const u8, pos: usize, found_name: *bool, found_participating: *bool) ?usize {
-        // PCRE keeps captures across iterations, so several groups sharing the
-        // name can be set at once; PCRE2 refers to the lowest-numbered set one.
-        // Groups are numbered in this walk's pre-order. In ECMAScript at most
-        // one of them participates.
-        if (!self.flags.ecmascript and found_participating.*) return null;
-        switch (node.node_type) {
-            .group => {
-                const group = node.data.group;
-                if (group.name) |group_name| {
-                    if (std.mem.eql(u8, group_name, name)) {
-                        found_name.* = true;
-                        if (group.capture_index) |index| {
-                            if (index > 0 and index <= self.captures.len and self.captures[index - 1].matched)
-                                found_participating.* = true;
-                            if (self.matchPresentCaptureBackreference(index, pos)) |end| return end;
-                        }
-                    }
-                }
-                return self.matchNamedBackreferenceParticipating(group.child, name, pos, found_name, found_participating);
-            },
-            .concat => {
-                if (self.matchNamedBackreferenceParticipating(node.data.concat.left, name, pos, found_name, found_participating)) |end| return end;
-                return self.matchNamedBackreferenceParticipating(node.data.concat.right, name, pos, found_name, found_participating);
-            },
-            .alternation => {
-                if (self.matchNamedBackreferenceParticipating(node.data.alternation.left, name, pos, found_name, found_participating)) |end| return end;
-                return self.matchNamedBackreferenceParticipating(node.data.alternation.right, name, pos, found_name, found_participating);
-            },
-            .star => return self.matchNamedBackreferenceParticipating(node.data.star.child, name, pos, found_name, found_participating),
-            .plus => return self.matchNamedBackreferenceParticipating(node.data.plus.child, name, pos, found_name, found_participating),
-            .optional => return self.matchNamedBackreferenceParticipating(node.data.optional.child, name, pos, found_name, found_participating),
-            .repeat => return self.matchNamedBackreferenceParticipating(node.data.repeat.child, name, pos, found_name, found_participating),
-            .lookahead => return self.matchNamedBackreferenceParticipating(node.data.lookahead.child, name, pos, found_name, found_participating),
-            .lookbehind => return self.matchNamedBackreferenceParticipating(node.data.lookbehind.child, name, pos, found_name, found_participating),
-            else => return null,
+        for (self.group_nodes[1..], 1..) |maybe_node, index| {
+            const n = maybe_node orelse continue;
+            const group_name = n.data.group.name orelse continue;
+            if (!std.mem.eql(u8, group_name, name)) continue;
+            found_name = true;
+            if (index <= self.captures.len and self.captures[index - 1].matched) {
+                found_participating = true;
+                if (self.matchPresentCaptureBackreference(index, pos)) |end| return end;
+                if (!self.flags.ecmascript) return null;
+            }
         }
+        return if (found_name and !found_participating) self.unsetBackreference(pos) else null;
     }
 };
 

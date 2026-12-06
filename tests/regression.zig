@@ -2328,3 +2328,122 @@ test "regression: ClassSet case-folding ranges, legacy Cyrillic, properties, and
         try std.testing.expectEqualStrings("a", m.slice);
     }
 }
+
+test "regression: backtracker PCRE2 atomic loops, backref continuations, lookbehind flags, captures, UTF-8, /v, and ReDoS" {
+    const allocator = std.testing.allocator;
+    const Flags = @import("regex").common.CompileFlags;
+    // Atomic group must keep PCRE loop rules in PCRE mode.
+    {
+        var re = try Regex.compile(allocator, "(?>x)(?:b|(a))*");
+        defer re.deinit();
+        var m = (try re.find("xab")) orelse return error.TestExpectedMatch;
+        defer m.deinit(allocator);
+        try std.testing.expect(m.captures_present[0]);
+        try std.testing.expectEqualStrings("a", m.captures[0]);
+    }
+    {
+        var re = try Regex.compile(allocator, "(?>x)(a??)*");
+        defer re.deinit();
+        var m = (try re.find("xaa")) orelse return error.TestExpectedMatch;
+        defer m.deinit(allocator);
+        try std.testing.expectEqualStrings("x", m.slice);
+    }
+    // PCRE backreference backtracking across same split position & inside lookbehind.
+    {
+        var re = try Regex.compile(allocator, "(?:ab|(a)b)\\1");
+        defer re.deinit();
+        var m = (try re.find("aba")) orelse return error.TestExpectedMatch;
+        defer m.deinit(allocator);
+        try std.testing.expectEqualStrings("aba", m.slice);
+    }
+    {
+        var re = try Regex.compile(allocator, "^(.+)(.+)\\2$");
+        defer re.deinit();
+        var m = (try re.find("xabab")) orelse return error.TestExpectedMatch;
+        defer m.deinit(allocator);
+        try std.testing.expectEqualStrings("x", m.captures[0]);
+        try std.testing.expectEqualStrings("ab", m.captures[1]);
+    }
+    {
+        var re = try Regex.compile(allocator, "(?<=(?:ab|(a)b)\\1)c");
+        defer re.deinit();
+        var m = (try re.find("abac")) orelse return error.TestExpectedMatch;
+        defer m.deinit(allocator);
+        try std.testing.expectEqualStrings("c", m.slice);
+    }
+    // Inline flags in variable-length PCRE lookbehind.
+    {
+        var re = try Regex.compile(allocator, "(?<=(?i:a)b?)c");
+        defer re.deinit();
+        try std.testing.expect(try re.isMatch("Ac"));
+    }
+    {
+        var re = try Regex.compile(allocator, "(?<=(?s:.)b?)c");
+        defer re.deinit();
+        try std.testing.expect(try re.isMatch("\nc"));
+    }
+    {
+        var re = try Regex.compile(allocator, "(?<=(?m:^)a{1,2})b");
+        defer re.deinit();
+        try std.testing.expect(try re.isMatch("x\nab"));
+    }
+    // Failed optional & negative lookahead must not leak partial captures.
+    {
+        var re = try Regex.compile(allocator, "((a)b)?");
+        defer re.deinit();
+        var m = (try re.find("ac")) orelse return error.TestExpectedMatch;
+        defer m.deinit(allocator);
+        try std.testing.expect(!m.captures_present[0]);
+        try std.testing.expect(!m.captures_present[1]);
+    }
+    {
+        var re = try Regex.compileWithFlags(allocator, "(?!(a)b)a", Flags{ .ecmascript = true });
+        defer re.deinit();
+        var m = (try re.find("ac")) orelse return error.TestExpectedMatch;
+        defer m.deinit(allocator);
+        try std.testing.expect(!m.captures_present[0]);
+    }
+    // Negated char class in UTF-8 mode must not split multi-byte characters.
+    {
+        var re = try Regex.compile(allocator, "(?=\\D)^\\D$");
+        defer re.deinit();
+        var m = (try re.find("é")) orelse return error.TestExpectedMatch;
+        defer m.deinit(allocator);
+        try std.testing.expectEqualStrings("é", m.slice);
+    }
+    // /v \q{} empty match, string backtracking, and reverse lookbehind.
+    {
+        const vflags = Flags{ .ecmascript = true, .unicode_sets = true };
+        var r1 = try Regex.compileWithFlags(allocator, "[\\q{}]", vflags);
+        defer r1.deinit();
+        var m1 = (try r1.find("a")) orelse return error.TestExpectedMatch;
+        defer m1.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 0), m1.end);
+
+        var r2 = try Regex.compileWithFlags(allocator, "[\\q{a|ab}]b", vflags);
+        defer r2.deinit();
+        try std.testing.expect(try r2.isMatch("ab"));
+
+        var r3 = try Regex.compileWithFlags(allocator, "(?<=[\\q{a|ab}])b", vflags);
+        defer r3.deinit();
+        try std.testing.expect(try r3.isMatch("ab"));
+    }
+    // Unicode /iu property and backreference folding.
+    {
+        const iu = Flags{ .unicode = true, .case_insensitive = true };
+        var r1 = try Regex.compileWithFlags(allocator, "^\\p{Ll}$", iu);
+        defer r1.deinit();
+        try std.testing.expect(try r1.isMatch("É"));
+        try std.testing.expect(try r1.isMatch("\u{212A}"));
+
+        var r2 = try Regex.compileWithFlags(allocator, "^(é)\\1$", iu);
+        defer r2.deinit();
+        try std.testing.expect(try r2.isMatch("éÉ"));
+    }
+    // Huge empty repeat inside lookbehind must not hang reachingStarts.
+    {
+        var re = try Regex.compile(allocator, "(?<=(?:){9000000000000000}a?)");
+        defer re.deinit();
+        try std.testing.expect(try re.isMatch("a"));
+    }
+}
