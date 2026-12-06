@@ -10,10 +10,10 @@ const std = @import("std");
 ///
 /// - **Thread-safe for concurrent reads**: Once a `Regex` is compiled, it can be safely
 ///   shared and used concurrently by multiple threads for matching operations.
-/// - **Immutable after compilation**: The `Regex` struct and its underlying NFA are
-///   immutable after `compile()` returns, making them inherently thread-safe.
-/// - **No internal synchronization needed**: Since the compiled pattern is read-only,
-///   no locks or atomic operations are required.
+/// - **Compiled pattern immutability**: The compiled NFA/AST is immutable after
+///   `compile()` returns. `isMatch()` uses an internal lock-free atomic pool of
+///   lazy search DFAs (`SearchDfaPool`) so concurrent threads can share one
+///   `Regex` safely without external locks.
 ///
 /// ## Matching Operations
 ///
@@ -30,8 +30,9 @@ const std = @import("std");
 ///   if using the same allocator across multiple threads. For concurrent usage,
 ///   consider using thread-local allocators or a thread-safe allocator like
 ///   `std.heap.ThreadSafeAllocator`.
-/// - **No internal caching**: The library does not maintain any match result caches
-///   or memoization that would require synchronization.
+/// - **Internal search DFA pool**: `isMatch()` caches warm lazy DFAs in an
+///   internal atomic pool allocated from the `Regex`'s allocator, so that
+///   allocator must be thread-safe when sharing a `Regex` across threads.
 ///
 /// ## Example Usage
 ///
@@ -43,7 +44,7 @@ const std = @import("std");
 /// var gpa: std.heap.DebugAllocator(.{}) = .init;
 /// const allocator = gpa.allocator();
 ///
-/// const regex = try Regex.compile(allocator, "\\d+");
+/// var regex = try Regex.compile(allocator, "\\d+");
 /// defer regex.deinit();
 ///
 /// // Thread 1
@@ -96,7 +97,7 @@ pub const ThreadSafety = struct {
 /// {
 ///     var ref = shared_regex.acquire();
 ///     defer ref.release();
-///     const match = try ref.regex.find("123");
+///     const match = try ref.regex().find("123");
 /// }
 ///
 /// // Thread 2
@@ -177,33 +178,30 @@ pub fn SharedRegex(comptime Regex: type) type {
 ///
 /// Example:
 /// ```zig
-/// threadlocal var regex_cache: RegexCache = undefined;
+/// threadlocal var regex_cache: ?RegexCache = null;
 ///
-/// pub fn processText(text: []const u8) !void {
-///     if (!regex_cache.initialized) {
-///         regex_cache = try RegexCache.init(allocator);
+/// pub fn processText(allocator: std.mem.Allocator, text: []const u8) !void {
+///     if (regex_cache == null) {
+///         regex_cache = RegexCache.init(allocator);
 ///     }
-///     defer if (regex_cache.initialized) regex_cache.deinit();
-///
-///     const regex = try regex_cache.get("\\d+");
+///     const regex = try regex_cache.?.get("\\d+");
 ///     const match = try regex.find(text);
+///     _ = match;
 /// }
 /// ```
 pub fn RegexCache(comptime Regex: type) type {
     return struct {
         const Self = @This();
-        const Entry = struct {
-            pattern: []const u8,
-            regex: Regex,
-        };
 
-        cache: std.StringHashMap(Regex),
+        /// Store heap-allocated `*Regex` values so returned `*const Regex`
+        /// pointers remain stable across HashMap growth/rehashes.
+        cache: std.StringHashMap(*Regex),
         allocator: std.mem.Allocator,
         initialized: bool = false,
 
         pub fn init(allocator: std.mem.Allocator) Self {
             return .{
-                .cache = std.StringHashMap(Regex).init(allocator),
+                .cache = std.StringHashMap(*Regex).init(allocator),
                 .allocator = allocator,
                 .initialized = true,
             };
@@ -212,44 +210,39 @@ pub fn RegexCache(comptime Regex: type) type {
         pub fn deinit(self: *Self) void {
             var it = self.cache.iterator();
             while (it.next()) |entry| {
-                var regex = entry.value_ptr.*;
-                regex.deinit();
+                entry.value_ptr.*.deinit();
+                self.allocator.destroy(entry.value_ptr.*);
                 self.allocator.free(entry.key_ptr.*);
             }
             self.cache.deinit();
             self.initialized = false;
         }
 
-        /// Get a compiled regex from cache, or compile and cache it
+        /// Get a compiled regex from cache, or compile and cache it.
+        /// Returned pointers stay valid until `clear()` or `deinit()`.
         pub fn get(self: *Self, pattern: []const u8) !*const Regex {
-            // Check if in cache
-            const entry = self.cache.getPtr(pattern);
-            if (entry) |regex_ptr| {
+            if (self.cache.get(pattern)) |regex_ptr| {
                 return regex_ptr;
             }
 
-            // Not in cache, compile and store
-            const regex = try Regex.compile(self.allocator, pattern);
-            errdefer {
-                var mut_regex = regex;
-                mut_regex.deinit();
-            }
+            const regex_ptr = try self.allocator.create(Regex);
+            errdefer self.allocator.destroy(regex_ptr);
+            regex_ptr.* = try Regex.compile(self.allocator, pattern);
+            errdefer regex_ptr.deinit();
 
             const owned_pattern = try self.allocator.dupe(u8, pattern);
             errdefer self.allocator.free(owned_pattern);
 
-            try self.cache.put(owned_pattern, regex);
-
-            // Return pointer to cached entry
-            return self.cache.getPtr(owned_pattern).?;
+            try self.cache.put(owned_pattern, regex_ptr);
+            return regex_ptr;
         }
 
         /// Clear all cached patterns
         pub fn clear(self: *Self) void {
             var it = self.cache.iterator();
             while (it.next()) |entry| {
-                var regex = entry.value_ptr.*;
-                regex.deinit();
+                entry.value_ptr.*.deinit();
+                self.allocator.destroy(entry.value_ptr.*);
                 self.allocator.free(entry.key_ptr.*);
             }
             self.cache.clearRetainingCapacity();
@@ -257,9 +250,20 @@ pub fn RegexCache(comptime Regex: type) type {
     };
 }
 
-test "thread safety documentation" {
-    // This test exists to ensure the module compiles
-    // The actual thread safety is guaranteed by the design
-    const testing = std.testing;
-    _ = testing;
+test "RegexCache pointer stability across rehashes" {
+    const Regex = @import("regex.zig").Regex;
+    const allocator = std.testing.allocator;
+    var cache = RegexCache(Regex).init(allocator);
+    defer cache.deinit();
+
+    const first = try cache.get("\\d+");
+    // Insert enough distinct patterns to force multiple HashMap rehashes.
+    var buf: [32]u8 = undefined;
+    for (0..64) |i| {
+        const pat = try std.fmt.bufPrint(&buf, "pat_{d}", .{i});
+        _ = try cache.get(pat);
+    }
+    // `first` must still be valid after rehashes.
+    try std.testing.expect(try first.isMatch("abc123"));
+    try std.testing.expectEqual(first, try cache.get("\\d+"));
 }
