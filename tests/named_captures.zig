@@ -333,3 +333,66 @@ test "named group: duplicate names in same alternative are rejected" {
     try std.testing.expect(try regex.isMatch("a"));
     try std.testing.expect(try regex.isMatch("b"));
 }
+
+test "replace: $&, $`, $' expansion tokens" {
+    const allocator = std.testing.allocator;
+    var regex = try Regex.compile(allocator, "[0-9]+");
+    defer regex.deinit();
+
+    const r1 = try regex.replace(allocator, "abc123def", "[$&]");
+    defer allocator.free(r1);
+    try std.testing.expectEqualStrings("abc[123]def", r1);
+
+    const r2 = try regex.replace(allocator, "abc123def", "($`|$&|$')");
+    defer allocator.free(r2);
+    try std.testing.expectEqualStrings("abc(abc|123|def)def", r2);
+
+    const r3 = try regex.replaceAll(allocator, "a1b2c", "<$&>");
+    defer allocator.free(r3);
+    try std.testing.expectEqualStrings("a<1>b<2>c", r3);
+
+    const r4 = try regex.replaceAll(allocator, "a1b2c", "[$`/$']");
+    defer allocator.free(r4);
+    try std.testing.expectEqualStrings("a[a/b2c]b[a1b/c]c", r4);
+}
+
+test "replace: $<name> and ${name} named capture references" {
+    const allocator = std.testing.allocator;
+    var regex = try Regex.compile(allocator, "(?<year>\\d{4})-(?<month>\\d{2})-(?<day>\\d{2})");
+    defer regex.deinit();
+
+    const r1 = try regex.replace(allocator, "date: 2026-12-06!", "$<day>/$<month>/$<year>");
+    defer allocator.free(r1);
+    try std.testing.expectEqualStrings("date: 06/12/2026!", r1);
+
+    const r2 = try regex.replace(allocator, "date: 2026-12-06!", "${day}.${month}.${year}");
+    defer allocator.free(r2);
+    try std.testing.expectEqualStrings("date: 06.12.2026!", r2);
+
+    const r3 = try regex.replaceAll(allocator, "2025-01-02 and 2026-12-06", "$<month>-$<day>-$<year>");
+    defer allocator.free(r3);
+    try std.testing.expectEqualStrings("01-02-2025 and 12-06-2026", r3);
+
+    // Unknown named group stays literal
+    const r4 = try regex.replace(allocator, "2026-12-06", "$<missing>/${missing}/$<year>");
+    defer allocator.free(r4);
+    try std.testing.expectEqualStrings("$<missing>/${missing}/2026", r4);
+}
+
+test "replace: optional unmatched and duplicate named captures" {
+    const allocator = std.testing.allocator;
+
+    // Optional named capture expands to empty string when unmatched
+    var opt_re = try Regex.compile(allocator, "(?<a>foo)(?<b>bar)?");
+    defer opt_re.deinit();
+    const r1 = try opt_re.replace(allocator, "foo", "[$<a>:$<b>]");
+    defer allocator.free(r1);
+    try std.testing.expectEqualStrings("[foo:]", r1);
+
+    // Duplicate named groups in alternatives use participating branch
+    var dup_re = try Regex.compileWithFlags(allocator, "(?<v>[a-z]+)|(?<v>[0-9]+)", .{ .ecmascript = true });
+    defer dup_re.deinit();
+    const r2 = try dup_re.replaceAll(allocator, "abc 123 def", "<$<v>>");
+    defer allocator.free(r2);
+    try std.testing.expectEqualStrings("<abc> <123> <def>", r2);
+}

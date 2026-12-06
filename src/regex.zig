@@ -2669,14 +2669,17 @@ pub const Regex = struct {
         }
     }
 
-    /// Append replacement string with backreferences (`$$`, `$0`, `$1`..`$N`, `${N}`) directly into `out`.
+    /// Append replacement string with backreferences (`$$`, `$&`, `` $` ``, `$'`, `$0`, `$1`..`$N`, `${N}`, `$<name>`, `${name}`) directly into `out`.
     fn appendExpandedReplacement(
+        self: *const Regex,
         allocator: std.mem.Allocator,
         out: *std.ArrayList(u8),
         replacement: []const u8,
-        captures: []const []const u8,
-        full_match: []const u8,
+        input: []const u8,
+        match_result: *const Match,
     ) !void {
+        const captures = match_result.captures;
+        const full_match = match_result.slice;
         var i: usize = 0;
         while (i < replacement.len) {
             if (replacement[i] == '$' and i + 1 < replacement.len) {
@@ -2689,28 +2692,77 @@ pub const Regex = struct {
                     continue;
                 }
 
-                // Check for ${N} braced capture reference
-                if (next_char == '{') {
-                    var j = i + 2;
-                    var idx: usize = 0;
-                    var overflow = false;
-                    while (j < replacement.len and replacement[j] >= '0' and replacement[j] <= '9') : (j += 1) {
-                        const d: usize = replacement[j] - '0';
-                        if (idx > (std.math.maxInt(usize) - d) / 10) {
-                            overflow = true;
-                        } else {
-                            idx = idx * 10 + d;
+                // Check for $& (entire match), $` (prefix before match), $' (suffix after match)
+                if (next_char == '&') {
+                    try out.appendSlice(allocator, full_match);
+                    i += 2;
+                    continue;
+                }
+                if (next_char == '`') {
+                    try out.appendSlice(allocator, input[0..match_result.start]);
+                    i += 2;
+                    continue;
+                }
+                if (next_char == '\'') {
+                    try out.appendSlice(allocator, input[match_result.end..]);
+                    i += 2;
+                    continue;
+                }
+
+                // Check for $<name> named capture reference
+                if (next_char == '<') {
+                    if (std.mem.indexOfScalarPos(u8, replacement, i + 2, '>')) |close| {
+                        const name = replacement[i + 2 .. close];
+                        if (name.len > 0 and self.named_captures.contains(name)) {
+                            if (self.getNamedCapture(match_result, name)) |val| {
+                                try out.appendSlice(allocator, val);
+                            }
+                            i = close + 1;
+                            continue;
                         }
                     }
-                    if (!overflow and j > i + 2 and j < replacement.len and replacement[j] == '}') {
-                        if (idx == 0) {
-                            try out.appendSlice(allocator, full_match);
-                            i = j + 1;
-                            continue;
-                        } else if (idx - 1 < captures.len) {
-                            try out.appendSlice(allocator, captures[idx - 1]);
-                            i = j + 1;
-                            continue;
+                }
+
+                // Check for ${N} or ${name} braced capture reference
+                if (next_char == '{') {
+                    if (std.mem.indexOfScalarPos(u8, replacement, i + 2, '}')) |close| {
+                        const inner = replacement[i + 2 .. close];
+                        if (inner.len > 0) {
+                            var all_digits = true;
+                            var idx: usize = 0;
+                            var overflow = false;
+                            for (inner) |c| {
+                                if (c >= '0' and c <= '9') {
+                                    const d: usize = c - '0';
+                                    if (idx > (std.math.maxInt(usize) - d) / 10) {
+                                        overflow = true;
+                                    } else {
+                                        idx = idx * 10 + d;
+                                    }
+                                } else {
+                                    all_digits = false;
+                                    break;
+                                }
+                            }
+                            if (all_digits) {
+                                if (!overflow) {
+                                    if (idx == 0) {
+                                        try out.appendSlice(allocator, full_match);
+                                        i = close + 1;
+                                        continue;
+                                    } else if (idx - 1 < captures.len) {
+                                        try out.appendSlice(allocator, captures[idx - 1]);
+                                        i = close + 1;
+                                        continue;
+                                    }
+                                }
+                            } else if (self.named_captures.contains(inner)) {
+                                if (self.getNamedCapture(match_result, inner)) |val| {
+                                    try out.appendSlice(allocator, val);
+                                }
+                                i = close + 1;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -2754,7 +2806,7 @@ pub const Regex = struct {
         }
     }
 
-    /// Replace the first match with the replacement string (supports backreferences $0, $1..$N, ${N})
+    /// Replace the first match with the replacement string (supports `$$`, `$&`, `` $` ``, `$'`, `$0`, `$1`..`$N`, `${N}`, `$<name>`, `${name}`)
     pub fn replace(self: *const Regex, allocator: std.mem.Allocator, input: []const u8, replacement: []const u8) ![]u8 {
         if (try self.find(input)) |match_result| {
             defer {
@@ -2776,7 +2828,7 @@ pub const Regex = struct {
             var out = try std.ArrayList(u8).initCapacity(allocator, before.len + replacement.len + after.len);
             errdefer out.deinit(allocator);
             try out.appendSlice(allocator, before);
-            try appendExpandedReplacement(allocator, &out, replacement, match_result.captures, match_result.slice);
+            try self.appendExpandedReplacement(allocator, &out, replacement, input, &match_result);
             try out.appendSlice(allocator, after);
             return out.toOwnedSlice(allocator);
         }
@@ -2785,7 +2837,7 @@ pub const Regex = struct {
         return allocator.dupe(u8, input);
     }
 
-    /// Replace all matches with the replacement string
+    /// Replace all matches with the replacement string (supports `$$`, `$&`, `` $` ``, `$'`, `$0`, `$1`..`$N`, `${N}`, `$<name>`, `${name}`)
     pub fn replaceAll(self: *const Regex, allocator: std.mem.Allocator, input: []const u8, replacement: []const u8) ![]u8 {
         const matches = try self.findAll(allocator, input);
         defer {
@@ -2805,10 +2857,10 @@ pub const Regex = struct {
         errdefer out.deinit(allocator);
 
         var input_pos: usize = 0;
-        for (matches) |match_result| {
+        for (matches) |*match_result| {
             try out.appendSlice(allocator, input[input_pos..match_result.start]);
             if (has_dollar) {
-                try appendExpandedReplacement(allocator, &out, replacement, match_result.captures, match_result.slice);
+                try self.appendExpandedReplacement(allocator, &out, replacement, input, match_result);
             } else {
                 try out.appendSlice(allocator, replacement);
             }
