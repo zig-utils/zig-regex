@@ -1029,6 +1029,7 @@ fn build(allocator: std.mem.Allocator, re: *const Regex, options: BuildOptions) 
                     const set = transitionBytes(t, re.flags);
                     const entry = try set_ids.getOrPut(set);
                     if (!entry.found_existing) {
+                        if (sets.items.len >= (1 << 24)) return error.ProgramTooLarge;
                         entry.value_ptr.* = @intCast(sets.items.len);
                         try sets.append(allocator, set);
                     }
@@ -1571,7 +1572,7 @@ pub const Scratch = struct {
     fn layout(capacity: Capacity) Layout {
         const dfa_cap: usize = @min(capacity.dfa_states, max_dfa_states);
         const states: usize = @max(capacity.states, 1);
-        const stride: u32 = @max(capacity.classes, 1) + 1;
+        const stride: u32 = @min(@max(capacity.classes, 1), 256) + 1;
         const words: u32 = @intCast((states + 31) / 32);
         var hash_len: u32 = 16;
         while (hash_len < dfa_cap * 2) hash_len *= 2;
@@ -1958,7 +1959,7 @@ pub const Scratch = struct {
         while (k < len) : (k += 1) {
             if (g.isAccepting(list[k] & ~group_bit)) {
                 accept = true;
-                var cut = k + 1;
+                var cut = if (longest) k + 1 else k;
                 if (longest) {
                     while (cut < len and list[cut] & group_bit == 0) cut += 1;
                 }
@@ -1999,6 +2000,7 @@ pub const Scratch = struct {
             }
         }
         const now_matched = matched or accept;
+        const any_survived = n != 0;
         // A match starting later cannot be leftmost once one is seen.
         if (!now_matched and !bitHas(seen, program.start)) {
             next[n] = program.start | if (longest) group_bit else 0;
@@ -2009,7 +2011,7 @@ pub const Scratch = struct {
         if (longest) sortGroups(next[0..n]);
         const tag = (mode_forward << 8) | (if (now_matched) tag_matched else 0) | Program.contextAfter(b, program.ctx_mask);
         const target = try self.intern(next[0..n], tag);
-        const start_bit: u32 = if (!now_matched and n == 1 and program.hasPrefilter()) trans_start else 0;
+        const start_bit: u32 = if (!now_matched and !any_survived and program.hasPrefilter()) trans_start else 0;
         return target * self.stride | accept_bit | start_bit;
     }
 
@@ -2128,22 +2130,31 @@ pub const Scratch = struct {
     fn dfaReverseStart(self: *Scratch, program: *const Program, input: []const u8, end: usize, from: usize) DfaError!usize {
         const classes = program.classes;
         var state = try self.startState(program, mode_reverse, program.reverseContextAt(input, end));
-        const stop = end - @min(end - from, self.allowance());
+        var stop = end - @min(end - from, self.allowance());
+        var counted = end;
         var best: ?usize = null;
         var i = end;
+        const trans = self.trans;
         while (true) {
             const sym: u32 = if (i == 0) program.class_count else classes[input[i - 1]];
-            const t = try self.transition(program, state, sym);
+            var t = trans[@as(usize, state) + sym];
+            if (t == trans_uncomputed) {
+                self.steps += counted - i;
+                counted = i;
+                t = try self.computeTransition(program, state, sym);
+                trans[@as(usize, state) + sym] = t;
+                stop = i - @min(i - from, self.allowance());
+            }
             if (t & trans_accept != 0) best = i;
             if (i == from or t & trans_dead != 0) break;
             if (i == stop) {
-                self.steps += end - i;
+                self.steps += counted - i;
                 return error.BudgetExceeded;
             }
             state = t & trans_row;
             i -= 1;
         }
-        self.steps += end - i;
+        self.steps += counted - i;
         // A consistent program always accepts here; a forged one must not
         // break the span's order.
         return best orelse end;
@@ -2298,7 +2309,7 @@ pub const Scratch = struct {
             while (k < current.len) : (k += 1) {
                 if (!g.isAccepting(current.ids[k])) continue;
                 best = .{ .start = @intCast(current.starts[k]), .end = pos };
-                current.len = k + 1;
+                current.len = k;
                 break;
             }
             if (pos == input.len or current.len == 0) break;
