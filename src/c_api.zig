@@ -11,9 +11,9 @@ const Match = @import("regex.zig").Match;
 /// ```c
 /// #include "zig_regex.h"
 ///
-/// ZigRegex* regex = zig_regex_compile("\\d+", NULL);
+/// ZigRegex* regex = zig_regex_compile("\\d+");
 /// if (regex) {
-///     bool matches = zig_regex_is_match(regex, "test 123");
+///     int matches = zig_regex_is_match(regex, "test 123");
 ///     printf("Matches: %d\n", matches);
 ///     zig_regex_free(regex);
 /// }
@@ -37,12 +37,21 @@ pub const ZigRegexError = enum(c_int) {
 // Global allocator for C API (uses C allocator)
 const c_allocator = std.heap.c_allocator;
 
+/// C-owned match wrapper holding a null-terminated copy of the matched text so
+/// `zig_match_get_text` never overreads past `match.slice` or dangles if the
+/// caller frees `input`.
+const CMatch = struct {
+    match: Match,
+    text_z: [:0]u8,
+};
+
 /// Compile a regex pattern
 ///
-/// Returns NULL on error.
+/// Returns NULL on error or NULL pattern.
 /// The returned regex must be freed with zig_regex_free().
-export fn zig_regex_compile(pattern: [*:0]const u8) ?*ZigRegex {
-    const pattern_slice = std.mem.span(pattern);
+export fn zig_regex_compile(pattern: ?[*:0]const u8) ?*ZigRegex {
+    const pat = pattern orelse return null;
+    const pattern_slice = std.mem.span(pat);
 
     const regex_ptr = c_allocator.create(Regex) catch return null;
     regex_ptr.* = Regex.compile(c_allocator, pattern_slice) catch {
@@ -64,14 +73,15 @@ export fn zig_regex_free(regex: ?*ZigRegex) void {
 
 /// Check if a pattern matches a string
 ///
-/// Returns 1 if matches, 0 if no match, -1 on error
-export fn zig_regex_is_match(regex: ?*ZigRegex, input: [*:0]const u8) c_int {
-    if (regex == null) return @backingInt(ZigRegexError.null_pointer);
+/// Returns 1 if matches, 0 if no match, negative ZigRegexError on error.
+export fn zig_regex_is_match(regex: ?*ZigRegex, input: ?[*:0]const u8) c_int {
+    const r = regex orelse return @intFromEnum(ZigRegexError.null_pointer);
+    const inp = input orelse return @intFromEnum(ZigRegexError.null_pointer);
 
-    const regex_ptr: *const Regex = @ptrCast(@alignCast(regex.?));
-    const input_slice = std.mem.span(input);
+    const regex_ptr: *const Regex = @ptrCast(@alignCast(r));
+    const input_slice = std.mem.span(inp);
 
-    const result = regex_ptr.isMatch(input_slice) catch return -1;
+    const result = regex_ptr.isMatch(input_slice) catch return @intFromEnum(ZigRegexError.compile_error);
     return if (result) 1 else 0;
 }
 
@@ -79,64 +89,70 @@ export fn zig_regex_is_match(regex: ?*ZigRegex, input: [*:0]const u8) c_int {
 ///
 /// Returns NULL if no match or on error.
 /// The returned match must be freed with zig_match_free().
-export fn zig_regex_find(regex: ?*ZigRegex, input: [*:0]const u8) ?*ZigMatch {
-    if (regex == null) return null;
+export fn zig_regex_find(regex: ?*ZigRegex, input: ?[*:0]const u8) ?*ZigMatch {
+    const r = regex orelse return null;
+    const inp = input orelse return null;
 
-    const regex_ptr: *const Regex = @ptrCast(@alignCast(regex.?));
-    const input_slice = std.mem.span(input);
+    const regex_ptr: *const Regex = @ptrCast(@alignCast(r));
+    const input_slice = std.mem.span(inp);
 
     const maybe_match = regex_ptr.find(input_slice) catch return null;
     if (maybe_match) |match| {
-        const match_ptr = c_allocator.create(Match) catch return null;
-        match_ptr.* = match;
+        var mut_match = match;
+        const text_z = c_allocator.dupeSentinel(u8, match.slice, 0) catch {
+            mut_match.deinit(c_allocator);
+            return null;
+        };
+        const match_ptr = c_allocator.create(CMatch) catch {
+            c_allocator.free(text_z);
+            mut_match.deinit(c_allocator);
+            return null;
+        };
+        match_ptr.* = .{ .match = match, .text_z = text_z };
         return @ptrCast(match_ptr);
     }
 
     return null;
 }
 
-/// Get the matched substring
+/// Get the matched substring (null-terminated, owned by the match).
 ///
 /// Returns NULL if match is NULL.
-/// The returned string is owned by the match and should not be freed separately.
 export fn zig_match_get_text(match: ?*ZigMatch) ?[*:0]const u8 {
-    if (match == null) return null;
-
-    const match_ptr: *const Match = @ptrCast(@alignCast(match.?));
-    // Note: This assumes the slice is null-terminated, which may not always be true
-    // In production, you'd want to copy to a null-terminated buffer
-    return @ptrCast(match_ptr.slice.ptr);
+    const m = match orelse return null;
+    const match_ptr: *const CMatch = @ptrCast(@alignCast(m));
+    return match_ptr.text_z.ptr;
 }
 
-/// Get the start position of a match
+/// Get the start position of a match (-1 on null or overflow)
 export fn zig_match_get_start(match: ?*ZigMatch) c_int {
-    if (match == null) return -1;
-
-    const match_ptr: *const Match = @ptrCast(@alignCast(match.?));
-    return @intCast(match_ptr.start);
+    const m = match orelse return -1;
+    const match_ptr: *const CMatch = @ptrCast(@alignCast(m));
+    if (match_ptr.match.start > std.math.maxInt(c_int)) return -1;
+    return @intCast(match_ptr.match.start);
 }
 
-/// Get the end position of a match
+/// Get the end position of a match (-1 on null or overflow)
 export fn zig_match_get_end(match: ?*ZigMatch) c_int {
-    if (match == null) return -1;
-
-    const match_ptr: *const Match = @ptrCast(@alignCast(match.?));
-    return @intCast(match_ptr.end);
+    const m = match orelse return -1;
+    const match_ptr: *const CMatch = @ptrCast(@alignCast(m));
+    if (match_ptr.match.end > std.math.maxInt(c_int)) return -1;
+    return @intCast(match_ptr.match.end);
 }
 
 /// Free a match result
 export fn zig_match_free(match: ?*ZigMatch) void {
     if (match) |m| {
-        const match_ptr: *Match = @ptrCast(@alignCast(m));
-        var mut_match = match_ptr.*;
-        mut_match.deinit(c_allocator);
+        const match_ptr: *CMatch = @ptrCast(@alignCast(m));
+        c_allocator.free(match_ptr.text_z);
+        match_ptr.match.deinit(c_allocator);
         c_allocator.destroy(match_ptr);
     }
 }
 
 /// Get version string
 export fn zig_regex_version() [*:0]const u8 {
-    return "0.1.0";
+    return "0.5.2";
 }
 
 // Header file generator (for documentation)
@@ -211,4 +227,25 @@ test "C API header generation" {
     defer result.deinit(std.testing.allocator);
     try std.testing.expect(result.items.len > 0);
     try std.testing.expect(std.mem.indexOf(u8, result.items, "ZIG_REGEX_H") != null);
+}
+
+test "C API null safety and owned null-terminated match text" {
+    try std.testing.expect(zig_regex_compile(null) == null);
+    try std.testing.expectEqual(@intFromEnum(ZigRegexError.null_pointer), zig_regex_is_match(null, "abc"));
+
+    const re = zig_regex_compile("\\d+") orelse return error.TestExpectedMatch;
+    defer zig_regex_free(re);
+    try std.testing.expectEqual(@intFromEnum(ZigRegexError.null_pointer), zig_regex_is_match(re, null));
+    try std.testing.expect(zig_regex_find(re, null) == null);
+
+    // Match text must be null-terminated at the match boundary and survive input free.
+    const dyn_input = try std.testing.allocator.dupeSentinel(u8, "abc123def", 0);
+    const m = zig_regex_find(re, dyn_input.ptr) orelse return error.TestExpectedMatch;
+    defer zig_match_free(m);
+    std.testing.allocator.free(dyn_input);
+
+    const txt = zig_match_get_text(m) orelse return error.TestExpectedMatch;
+    try std.testing.expectEqualStrings("123", std.mem.span(txt));
+    try std.testing.expectEqual(@as(c_int, 3), zig_match_get_start(m));
+    try std.testing.expectEqual(@as(c_int, 6), zig_match_get_end(m));
 }

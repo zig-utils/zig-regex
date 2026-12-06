@@ -8,7 +8,7 @@ const std = @import("std");
 /// Example usage:
 /// ```zig
 /// const Regex = @import("regex").Regex;
-/// const regex = try Regex.compile(allocator, "\\d+");
+/// var regex = try Regex.compile(allocator, "\\d+");
 /// defer regex.deinit();
 /// if (try regex.find("abc123")) |match| {
 ///     std.debug.print("Found: {s}\n", .{match.slice});
@@ -108,8 +108,8 @@ pub const profiling = @import("profiling.zig");
 // Version information
 pub const version = std.SemanticVersion{
     .major = 0,
-    .minor = 1,
-    .patch = 0,
+    .minor = 5,
+    .patch = 2,
 };
 
 test {
