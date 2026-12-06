@@ -1376,18 +1376,23 @@ pub const Scratch = struct {
                 .rep => blk: {
                     const s = p.set(i.a);
                     const max: usize = if (i.c == unbounded) input.len - pos else @min(i.c, input.len - pos);
+                    const avail = self.step_budget - self.steps;
                     if (i.flags & flag_lazy == 0) {
+                        const scan_limit: usize = @intCast(@min(@as(u64, max), avail));
                         var n: usize = 0;
-                        while (n < max and setHas(s, input[pos + n])) n += 1;
+                        while (n < scan_limit and setHas(s, input[pos + n])) n += 1;
                         try self.charge(n);
+                        if (n == scan_limit and n < max and setHas(s, input[pos + n])) return error.BudgetExceeded;
                         if (n < i.b) break :blk false;
                         if (n > i.b) try self.push(&sp, .{ .kind = .rep_greedy, .a = pc, .b = pos + n, .c = pos + i.b });
                         pos += n;
                     } else {
                         if (i.b > max) break :blk false;
+                        const scan_limit: usize = @intCast(@min(@as(u64, i.b), avail));
                         var n: usize = 0;
-                        while (n < i.b and setHas(s, input[pos + n])) n += 1;
+                        while (n < scan_limit and setHas(s, input[pos + n])) n += 1;
                         try self.charge(n);
+                        if (n == scan_limit and n < i.b and setHas(s, input[pos + n])) return error.BudgetExceeded;
                         if (n < i.b) break :blk false;
                         if (max > i.b) try self.push(&sp, .{ .kind = .rep_lazy, .a = pc, .b = pos + i.b, .c = pos + max });
                         pos += i.b;
@@ -1628,6 +1633,18 @@ test "bt: backreference, lookaround, atomic and a large counted repeat" {
             try std.testing.expectEqual(w[1], got.?.end);
         } else try std.testing.expect(got == null);
     }
+}
+
+test "bt: .rep respects step_budget without scanning past budget" {
+    const gpa = std.testing.allocator;
+    var p = try Program.compile(gpa, "a+b", .{ .bytes = true });
+    defer p.deinit(gpa);
+    var s = try Scratch.init(gpa, &p);
+    defer s.deinit(gpa);
+    s.step_budget = 20;
+    const hay: [10_000]u8 = @splat('a');
+    try std.testing.expectError(error.BudgetExceeded, p.find(&s, &hay));
+    try std.testing.expect(s.steps <= s.step_budget);
 }
 
 test {

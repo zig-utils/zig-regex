@@ -442,6 +442,7 @@ pub const Program = struct {
     pub fn isMatch(self: *const Program, scratch: *Scratch, input: []const u8) MatchError!bool {
         try scratch.bind(self);
         scratch.steps = 0;
+        if (scratch.dfa_cap == 0) return (try scratch.nfaFind(self, input, 0, true)) != null;
         const found = scratch.dfaEarliestEnd(self, input, 0) catch |err| switch (err) {
             error.DfaFull => {
                 scratch.resetDfa();
@@ -463,6 +464,7 @@ pub const Program = struct {
         try scratch.bind(self);
         scratch.steps = 0;
         if (start > input.len) return null;
+        if (scratch.dfa_cap == 0) return scratch.nfaFind(self, input, start, false);
         return scratch.dfaFind(self, input, start) catch |err| switch (err) {
             error.DfaFull => {
                 scratch.resetDfa();

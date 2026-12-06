@@ -248,6 +248,7 @@ pub const VM = struct {
     }
 
     fn runLeftmostFirst(self: *VM, input: []const u8, start_pos: usize, anchored: bool) !?MatchResult {
+        if (start_pos > input.len) return null;
         var current_threads = self.cur_threads;
         var next_threads = self.nxt_threads;
         defer {
@@ -432,6 +433,7 @@ pub const VM = struct {
     }
 
     fn runLongest(self: *VM, input: []const u8, start_pos: usize, anchored: bool) !?MatchResult {
+        if (start_pos > input.len) return null;
         var current_threads = self.cur_threads;
         var next_threads = self.nxt_threads;
         defer {
@@ -676,4 +678,7 @@ test "vm find in string" {
         try std.testing.expectEqual(@as(usize, 1), res.start);
         try std.testing.expectEqual(@as(usize, 2), res.end);
     }
+    // Out-of-bounds start_pos returns null cleanly instead of panicking.
+    try std.testing.expectEqual(@as(?MatchResult, null), try vm.matchAt("abc", 4));
+    try std.testing.expectEqual(@as(?MatchResult, null), try vm.matchAtLeftmostFirst("abc", 4));
 }

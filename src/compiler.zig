@@ -614,8 +614,46 @@ pub const Compiler = struct {
         return Fragment{ .start = start, .accept = accept };
     }
 
+    fn nodeCanMatchEmpty(node: *ast.Node) bool {
+        return switch (node.node_type) {
+            .empty, .anchor, .lookahead, .lookbehind, .star, .optional => true,
+            .literal, .any, .char_class, .backref, .unicode_property, .class_set => false,
+            .plus => nodeCanMatchEmpty(node.data.plus.child),
+            .repeat => node.data.repeat.bounds.min == 0 or nodeCanMatchEmpty(node.data.repeat.child),
+            .group => nodeCanMatchEmpty(node.data.group.child),
+            .concat => blk: {
+                var cur = node;
+                while (cur.node_type == .concat) {
+                    const step = ast.spine(cur);
+                    if (!nodeCanMatchEmpty(step.side)) break :blk false;
+                    cur = step.next;
+                }
+                break :blk nodeCanMatchEmpty(cur);
+            },
+            .alternation => blk: {
+                var cur = node;
+                while (cur.node_type == .alternation) {
+                    const step = ast.spine(cur);
+                    if (nodeCanMatchEmpty(step.side)) break :blk true;
+                    cur = step.next;
+                }
+                break :blk nodeCanMatchEmpty(cur);
+            },
+        };
+    }
+
     /// Compile plus (+) or lazy plus (+?)
     fn compilePlus(self: *Compiler, child: *ast.Node, greedy: bool) !Fragment {
+        if (self.flags.ecmascript and nodeCanMatchEmpty(child)) {
+            // Separate the mandatory first iteration from the star tail so an
+            // empty first iteration does not collide in `visited` with the loop
+            // back-edge at the same byte offset (e.g. /(?:|a)+/, /(?:a??)+/).
+            const first = try self.compileNode(child);
+            const tail = try self.compileStar(child, greedy);
+            try self.nfa.getState(first.accept).addTransition(Transition.epsilon(tail.start));
+            return Fragment{ .start = first.start, .accept = tail.accept };
+        }
+
         const child_frag = try self.compileNode(child);
 
         const start = try self.nfa.addState();

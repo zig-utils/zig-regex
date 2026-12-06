@@ -411,6 +411,7 @@ pub const LazyDfa = struct {
         const move_buf = try allocator.alloc(u64, word_count);
         errdefer allocator.free(move_buf);
         const closure_buf = try allocator.alloc(u64, word_count);
+        errdefer allocator.free(closure_buf);
         var self: LazyDfa = .{
             .allocator = allocator,
             .nfa = nfa,
@@ -457,12 +458,10 @@ pub const LazyDfa = struct {
         // so this is epsilon-only.
         @memset(self.start_closure, 0);
         @memset(self.move_buf, 0);
+        errdefer self.stack.deinit(allocator);
         if (nfa.start_state < num_states) {
             bitSet(self.move_buf, nfa.start_state);
-            self.closure(self.move_buf, 0, self.start_closure) catch {
-                @memset(self.start_closure, 0);
-                bitSet(self.start_closure, nfa.start_state);
-            };
+            try self.closure(self.move_buf, 0, self.start_closure);
         }
         @memset(self.move_buf, 0);
         return self;
@@ -962,7 +961,11 @@ pub const LazyDfa = struct {
     fn getStart(self: *LazyDfa, flags: u8) Error!i32 {
         if (self.start_cache[flags] != UNCOMPUTED) return self.start_cache[flags];
         if (self.ordered) {
-            const idx = try self.internOrdered(&[_]u32{@intCast(self.nfa.start_state)}, flags);
+            const seed = if (self.nfa.start_state < self.num_states)
+                &[_]u32{@intCast(self.nfa.start_state)}
+            else
+                &[_]u32{};
+            const idx = try self.internOrdered(seed, flags);
             self.start_cache[flags] = idx;
             return idx;
         }
@@ -1385,5 +1388,32 @@ test "LazyDfa byte equivalence classes, SIMD accel, and cache reset" {
         // Start state should have been promoted to SIMD exit-byte accel (kind == 2, n == 2: 'f', 'b').
         try std.testing.expectEqual(@as(u8, 2), d.accel.items[0].kind);
         try std.testing.expectEqual(@as(u8, 2), d.accel.items[0].n);
+    }
+
+    // Empty NFA in ordered mode does not panic on out-of-range start_state.
+    {
+        var empty_nfa = compiler.NFA.init(allocator);
+        defer empty_nfa.deinit();
+        var d = try LazyDfa.init(allocator, &empty_nfa, .{ .ecmascript = true });
+        defer d.deinit();
+        const scan = try d.longestMatchFrom("abc", 0);
+        try std.testing.expectEqual(@as(?usize, null), scan.end);
+    }
+
+    // ECMAScript nullable `+` matches non-empty body on 2nd iteration instead of collapsing to "".
+    {
+        for ([_][]const u8{ "(?:|a)+", "(?:a??)+" }) |pat| {
+            var p = try parser.Parser.init(allocator, pat);
+            p.ecmascript = true;
+            var tree = try p.parse();
+            defer tree.deinit();
+            var comp = compiler.Compiler.initWithFlags(allocator, .{ .ecmascript = true });
+            defer comp.deinit();
+            const nfa = try comp.compile(&tree);
+            var d = try LazyDfa.init(allocator, nfa, .{ .ecmascript = true });
+            defer d.deinit();
+            const scan = try d.longestMatchFrom("a", 0);
+            try std.testing.expectEqual(@as(?usize, 1), scan.end);
+        }
     }
 }
