@@ -897,7 +897,7 @@ pub const Regex = struct {
             }
             const end = found_end orelse break;
             n += 1;
-            pos = if (end > scan) end else end + 1;
+            pos = if (end > scan) end else self.advanceEmpty(input, end);
         }
         return n;
     }
@@ -925,7 +925,7 @@ pub const Regex = struct {
             if (sc.end) |end| {
                 if (v) |*vv| {
                     if (try vv.matchAt(input, scan)) |result| {
-                        return try self.buildMatch(input, result);
+                        return try buildMatchWithAllocator(self.allocator, vv.allocator, input, result);
                     }
                 } else {
                     return Match{ .slice = input[scan..end], .start = scan, .end = end };
@@ -969,16 +969,15 @@ pub const Regex = struct {
             const end = matched_end orelse break;
             if (v) |*vv| {
                 if (try vv.matchAt(input, scan)) |result| {
-                    const captures = try allocator.alloc([]const u8, result.captures.len);
-                    for (result.captures, 0..) |cap, i| captures[i] = cap.text;
-                    self.allocator.free(result.captures);
-                    try matches.append(allocator, Match{ .slice = input[result.start..result.end], .start = result.start, .end = result.end, .captures = captures });
-                    pos = if (result.end > result.start) result.end else result.end + 1;
+                    var m = try buildMatchWithAllocator(allocator, vv.allocator, input, result);
+                    errdefer m.deinit(allocator);
+                    try matches.append(allocator, m);
+                    pos = if (result.end > result.start) result.end else self.advanceEmpty(input, result.end);
                     continue;
                 }
             }
             try matches.append(allocator, Match{ .slice = input[scan..end], .start = scan, .end = end });
-            pos = if (end > scan) end else end + 1;
+            pos = if (end > scan) end else self.advanceEmpty(input, end);
         }
     }
 
@@ -1175,6 +1174,14 @@ pub const Regex = struct {
         if (pos >= input.len) return input.len + 1;
         const len = common.ecmaCodePointLen(input, pos) orelse return pos + 1;
         return pos + len;
+    }
+
+    /// Advance past a zero-width match at `pos` without splitting multi-byte
+    /// UTF-8 code points in UTF-8/Unicode mode.
+    fn advanceEmpty(self: *const Regex, input: []const u8, pos: usize) usize {
+        if (pos >= input.len) return input.len + 1;
+        if (self.flags.bytes) return pos + 1;
+        return nextCodepointStart(input, pos);
     }
 
     // --- Prefilter hints (issue #10) -------------------------------------
@@ -1436,7 +1443,7 @@ pub const Regex = struct {
                             if (scan >= input.len) break;
                             if (try virtual_machine.matchAt(input, scan)) |result| {
                                 var r = result;
-                                r.deinit(self.allocator);
+                                r.deinit(virtual_machine.allocator);
                                 return true;
                             }
                             scan += 1;
@@ -1504,59 +1511,34 @@ pub const Regex = struct {
         return if (engine.answered_with_memo) 2 * engine.step_count else engine.step_count;
     }
 
-    /// Helper to build a Match from a VM MatchResult
-    fn buildMatch(self: *const Regex, input: []const u8, result: vm.MatchResult) !Match {
-        // Convert VM result to Match
-        var captures_list = try std.ArrayList([]const u8).initCapacity(self.allocator, result.captures.len);
-        errdefer captures_list.deinit(self.allocator);
-        const present = try self.allocator.alloc(bool, result.captures.len);
-        errdefer self.allocator.free(present);
-        const spans = try self.allocator.alloc([2]usize, result.captures.len);
-        errdefer self.allocator.free(spans);
+    /// Helper to build a Match from a VM MatchResult using explicit output and
+    /// result allocators (always freeing `result.captures` even on OOM).
+    fn buildMatchWithAllocator(
+        out_allocator: std.mem.Allocator,
+        result_allocator: std.mem.Allocator,
+        input: []const u8,
+        result: vm.MatchResult,
+    ) !Match {
+        defer result_allocator.free(result.captures);
+        if (result.captures.len == 0) {
+            return Match{
+                .slice = input[result.start..result.end],
+                .start = result.start,
+                .end = result.end,
+            };
+        }
+        const captures = try out_allocator.alloc([]const u8, result.captures.len);
+        errdefer out_allocator.free(captures);
+        const present = try out_allocator.alloc(bool, result.captures.len);
+        errdefer out_allocator.free(present);
+        const spans = try out_allocator.alloc([2]usize, result.captures.len);
+        errdefer out_allocator.free(spans);
 
         for (result.captures, 0..) |cap, i| {
-            try captures_list.append(self.allocator, cap.text);
+            captures[i] = cap.text;
             present[i] = cap.matched;
             spans[i] = .{ cap.start, cap.end };
         }
-
-        const captures = try captures_list.toOwnedSlice(self.allocator);
-
-        const match_result = Match{
-            .slice = input[result.start..result.end],
-            .start = result.start,
-            .end = result.end,
-            .captures = captures,
-            .captures_present = present,
-            .capture_spans = spans,
-        };
-
-        // Free the VM result (but not the capture text which is from input)
-        self.allocator.free(result.captures);
-
-        return match_result;
-    }
-
-    /// Helper to build a Match from a Backtrack MatchResult
-    fn buildBacktrackMatch(self: *const Regex, input: []const u8, result: backtrack.BacktrackMatch) !Match {
-        var captures_list = try std.ArrayList([]const u8).initCapacity(self.allocator, result.captures.len);
-        errdefer captures_list.deinit(self.allocator);
-        const present = try self.allocator.alloc(bool, result.captures.len);
-        errdefer self.allocator.free(present);
-        const spans = try self.allocator.alloc([2]usize, result.captures.len);
-        errdefer self.allocator.free(spans);
-
-        for (result.captures, 0..) |cap, i| {
-            present[i] = cap.matched;
-            spans[i] = .{ cap.start, cap.end };
-            if (cap.matched) {
-                try captures_list.append(self.allocator, input[cap.start..cap.end]);
-            } else {
-                try captures_list.append(self.allocator, "");
-            }
-        }
-
-        const captures = try captures_list.toOwnedSlice(self.allocator);
 
         return Match{
             .slice = input[result.start..result.end],
@@ -1566,6 +1548,47 @@ pub const Regex = struct {
             .captures_present = present,
             .capture_spans = spans,
         };
+    }
+
+    /// Helper to build a Match from a Backtrack MatchResult.
+    fn buildBacktrackMatchWithAllocator(
+        out_allocator: std.mem.Allocator,
+        input: []const u8,
+        result: backtrack.BacktrackMatch,
+    ) !Match {
+        if (result.captures.len == 0) {
+            return Match{
+                .slice = input[result.start..result.end],
+                .start = result.start,
+                .end = result.end,
+            };
+        }
+        const captures = try out_allocator.alloc([]const u8, result.captures.len);
+        errdefer out_allocator.free(captures);
+        const present = try out_allocator.alloc(bool, result.captures.len);
+        errdefer out_allocator.free(present);
+        const spans = try out_allocator.alloc([2]usize, result.captures.len);
+        errdefer out_allocator.free(spans);
+
+        for (result.captures, 0..) |cap, i| {
+            present[i] = cap.matched;
+            spans[i] = .{ cap.start, cap.end };
+            captures[i] = if (cap.matched) input[cap.start..cap.end] else "";
+        }
+
+        return Match{
+            .slice = input[result.start..result.end],
+            .start = result.start,
+            .end = result.end,
+            .captures = captures,
+            .captures_present = present,
+            .capture_spans = spans,
+        };
+    }
+
+    /// Helper to build a Match from a Backtrack MatchResult
+    fn buildBacktrackMatch(self: *const Regex, input: []const u8, result: backtrack.BacktrackMatch) !Match {
+        return buildBacktrackMatchWithAllocator(self.allocator, input, result);
     }
 
     /// Find the first match in the input string
@@ -1677,7 +1700,7 @@ pub const Regex = struct {
                     error.OnePassNonAscii => break :one_pass,
                     else => return err,
                 };
-                if (attempt) |result| return try self.buildMatch(input, result);
+                if (attempt) |result| return try buildMatchWithAllocator(self.allocator, self.allocator, input, result);
                 scan = plan.nextScan(input, scan);
             }
             return null;
@@ -1710,7 +1733,7 @@ pub const Regex = struct {
                         while (std.mem.indexOf(u8, input[search_from..], prefix)) |rel_pos| {
                             const prefix_pos = search_from + rel_pos;
                             if (try virtual_machine.matchAt(input, prefix_pos)) |result| {
-                                return try self.buildMatch(input, result);
+                                return try buildMatchWithAllocator(self.allocator, virtual_machine.allocator, input, result);
                             }
                             // Try next occurrence
                             search_from = prefix_pos + 1;
@@ -1729,7 +1752,7 @@ pub const Regex = struct {
                             while (scan < input.len and !fb[input[scan]]) scan += 1;
                             if (scan >= input.len) break;
                             if (try virtual_machine.matchAt(input, scan)) |result| {
-                                return try self.buildMatch(input, result);
+                                return try buildMatchWithAllocator(self.allocator, virtual_machine.allocator, input, result);
                             }
                             scan += 1;
                         }
@@ -1738,7 +1761,7 @@ pub const Regex = struct {
                 }
 
                 if (try virtual_machine.find(input)) |result| {
-                    return try self.buildMatch(input, result);
+                    return try buildMatchWithAllocator(self.allocator, virtual_machine.allocator, input, result);
                 }
 
                 return null;
@@ -1764,8 +1787,9 @@ pub const Regex = struct {
     }
 
     fn findFromInner(self: *const Regex, input: []const u8, start: usize, reuse_vm: ?*vm.VM) !?Match {
-        if (self.requiredAbsent(input)) return null;
-        const from = @min(start, input.len);
+        if (start > input.len) return null;
+        const from = start;
+        if (self.requiredAbsent(input[from..])) return null;
         if (self.anchoredStartSkipped(from)) return null;
 
         if (self.opt_info.exact_literal) |lit| {
@@ -1845,7 +1869,7 @@ pub const Regex = struct {
                             error.OnePassNonAscii => break :one_pass,
                             else => return err,
                         };
-                        if (attempt) |result| return try self.buildMatch(input, result);
+                        if (attempt) |result| return try buildMatchWithAllocator(self.allocator, self.allocator, input, result);
                         scan = plan.nextScan(input, scan);
                     }
                     return null;
@@ -1857,7 +1881,7 @@ pub const Regex = struct {
                         while (std.mem.indexOf(u8, input[search_from..], prefix)) |rel_pos| {
                             const prefix_pos = search_from + rel_pos;
                             if (try virtual_machine.matchAt(input, prefix_pos)) |result| {
-                                return try self.buildMatch(input, result);
+                                return try buildMatchWithAllocator(self.allocator, virtual_machine.allocator, input, result);
                             }
                             search_from = prefix_pos + 1;
                         }
@@ -1872,7 +1896,7 @@ pub const Regex = struct {
                             while (scan < input.len and !fb[input[scan]]) scan += 1;
                             if (scan >= input.len) break;
                             if (try virtual_machine.matchAt(input, scan)) |result| {
-                                return try self.buildMatch(input, result);
+                                return try buildMatchWithAllocator(self.allocator, virtual_machine.allocator, input, result);
                             }
                             scan += 1;
                         }
@@ -1883,7 +1907,7 @@ pub const Regex = struct {
                 var scan: usize = from;
                 while (scan <= input.len) {
                     if (try virtual_machine.matchAt(input, scan)) |result| {
-                        return try self.buildMatch(input, result);
+                        return try buildMatchWithAllocator(self.allocator, virtual_machine.allocator, input, result);
                     }
                     if (scan == input.len) break;
                     scan += 1;
@@ -2023,11 +2047,10 @@ pub const Regex = struct {
                     scan = plan.nextScan(input, scan);
                 }
                 const result = found orelse break;
-                const captures = try allocator.alloc([]const u8, result.captures.len);
-                for (result.captures, 0..) |cap, i| captures[i] = cap.text;
-                allocator.free(result.captures);
-                try matches.append(allocator, Match{ .slice = input[result.start..result.end], .start = result.start, .end = result.end, .captures = captures });
-                pos = if (result.end > result.start) result.end else result.end + 1;
+                var m = try buildMatchWithAllocator(allocator, allocator, input, result);
+                errdefer m.deinit(allocator);
+                try matches.append(allocator, m);
+                pos = if (result.end > result.start) result.end else self.advanceEmpty(input, result.end);
             }
             return matches.toOwnedSlice(allocator);
         }
@@ -2085,65 +2108,35 @@ pub const Regex = struct {
                 }
                 const r = result orelse break;
                 // matchAt reports absolute positions; captures index into `input`.
-                const captures = try allocator.alloc([]const u8, r.captures.len);
-                for (r.captures, 0..) |cap, i| captures[i] = cap.text;
-                self.allocator.free(r.captures);
-
-                try matches.append(allocator, Match{
-                    .slice = input[r.start..r.end],
-                    .start = r.start,
-                    .end = r.end,
-                    .captures = captures,
-                });
+                var m = try buildMatchWithAllocator(allocator, virtual_machine.allocator, input, r);
+                errdefer m.deinit(allocator);
+                try matches.append(allocator, m);
 
                 // Advance past the match (avoid looping on zero-width matches).
-                pos = if (r.end > r.start) r.end else r.end + 1;
+                pos = if (r.end > r.start) r.end else self.advanceEmpty(input, r.end);
             }
             return matches.toOwnedSlice(allocator);
         }
 
         // `<= input.len` so a zero-width match at end of input (e.g. `a*`, a lazy
         // quantifier, or an optional group on empty input) is found — matching the
-        // Thompson path and find()/isMatch().
+        // Thompson path and find()/isMatch(). Search against the full `input`
+        // starting at `pos` so `^`, `\A`, lookbehinds, and `\b` preserve context.
+        var engine = try self.backtrack_engine.?.forSearch();
+        defer engine.deinit();
         while (pos <= input.len) {
-            switch (self.engine_type) {
-                .thompson_nfa => unreachable, // handled above
-                .backtracking => {
-                    if (try self.findBacktracking(input[pos..], 0)) |result| {
-                        var mut_result = result;
-                        defer mut_result.deinit(self.allocator);
+            if (try self.searchWith(&engine, input, pos)) |result| {
+                var mut_result = result;
+                defer mut_result.deinit(engine.allocator);
 
-                        // Adjust positions relative to original input
-                        const adjusted_start = pos + result.start;
-                        const adjusted_end = pos + result.end;
+                var m = try buildBacktrackMatchWithAllocator(allocator, input, result);
+                errdefer m.deinit(allocator);
+                try matches.append(allocator, m);
 
-                        var captures_list = try std.ArrayList([]const u8).initCapacity(allocator, result.captures.len);
-                        errdefer captures_list.deinit(allocator);
-
-                        for (result.captures) |cap| {
-                            if (cap.matched) {
-                                // Capture positions are relative to the sliced input (input[pos..])
-                                try captures_list.append(allocator, input[pos + cap.start .. pos + cap.end]);
-                            } else {
-                                try captures_list.append(allocator, "");
-                            }
-                        }
-
-                        const captures = try captures_list.toOwnedSlice(allocator);
-
-                        try matches.append(allocator, Match{
-                            .slice = input[adjusted_start..adjusted_end],
-                            .start = adjusted_start,
-                            .end = adjusted_end,
-                            .captures = captures,
-                        });
-
-                        // Move past this match (avoid infinite loop on zero-width matches)
-                        pos = if (adjusted_end > adjusted_start) adjusted_end else adjusted_end + 1;
-                    } else {
-                        break;
-                    }
-                },
+                // Move past this match (avoid infinite loop on zero-width matches)
+                pos = if (result.end > result.start) result.end else self.advanceEmpty(input, result.end);
+            } else {
+                break;
             }
         }
 
@@ -2488,9 +2481,9 @@ pub const Regex = struct {
             while (self.nextLineStart(input, pos)) |s| {
                 if (try machine.matchAt(input, s)) |r| {
                     var rr = r;
-                    rr.deinit(self.allocator);
+                    rr.deinit(machine.allocator);
                     n += 1;
-                    pos = if (r.end > s) r.end else s + 1;
+                    pos = if (r.end > s) r.end else self.advanceEmpty(input, s);
                 } else {
                     pos = s + 1;
                 }
@@ -2524,23 +2517,24 @@ pub const Regex = struct {
                         scan += 1;
                     }
                     var r = result orelse break;
-                    r.deinit(self.allocator);
+                    r.deinit(virtual_machine.allocator);
                     n += 1;
-                    pos = if (r.end > r.start) r.end else r.end + 1;
+                    pos = if (r.end > r.start) r.end else self.advanceEmpty(input, r.end);
                 }
                 return n;
             },
             .backtracking => {
                 // `<= input.len` so a zero-width match at end of input is counted,
-                // matching the Thompson path and find()/isMatch().
+                // matching the Thompson path and find()/isMatch(). Search against
+                // the full `input` at `pos` to preserve anchor/lookbehind context.
+                var engine = try self.backtrack_engine.?.forSearch();
+                defer engine.deinit();
                 while (pos <= input.len) {
-                    if (try self.findBacktracking(input[pos..], 0)) |result| {
+                    if (try self.searchWith(&engine, input, pos)) |result| {
                         var mut_result = result;
-                        mut_result.deinit(self.allocator);
-                        const adjusted_start = pos + result.start;
-                        const adjusted_end = pos + result.end;
+                        mut_result.deinit(engine.allocator);
                         n += 1;
-                        pos = if (adjusted_end > adjusted_start) adjusted_end else adjusted_end + 1;
+                        pos = if (result.end > result.start) result.end else self.advanceEmpty(input, result.end);
                     } else break;
                 }
                 return n;
@@ -2698,75 +2692,49 @@ pub const Regex = struct {
         pub fn next(self: *MatchIterator, allocator: std.mem.Allocator) !?Match {
             if (self.done) return null;
 
-            while (self.pos <= self.input.len) {
-                switch (self.regex.engine_type) {
-                    .thompson_nfa => {
-                        const nfa_mut = @constCast(&self.regex.nfa);
-                        var virtual_machine = vm.VM.init(
-                            allocator,
-                            nfa_mut,
-                            self.regex.capture_count,
-                            self.regex.flags,
-                        );
-                        defer virtual_machine.deinit();
+            switch (self.regex.engine_type) {
+                .thompson_nfa => {
+                    const nfa_mut = @constCast(&self.regex.nfa);
+                    var virtual_machine = vm.VM.init(
+                        allocator,
+                        nfa_mut,
+                        self.regex.capture_count,
+                        self.regex.flags,
+                    );
+                    defer virtual_machine.deinit();
+
+                    const prefix: ?[]const u8 = if (self.regex.flags.case_insensitive) null else self.regex.opt_info.literal_prefix;
+                    const first_bytes: ?*const [256]bool = if (prefix != null) null else if (self.regex.opt_info.first_bytes) |*fb| fb else null;
+
+                    while (self.pos <= self.input.len) {
+                        if (prefix) |p| {
+                            const rel = std.mem.indexOf(u8, self.input[self.pos..], p) orelse break;
+                            self.pos += rel;
+                        } else if (first_bytes) |fb| {
+                            while (self.pos < self.input.len and !fb[self.input[self.pos]]) self.pos += 1;
+                            if (self.pos >= self.input.len) break;
+                        }
 
                         if (try virtual_machine.matchAt(self.input, self.pos)) |result| {
-                            const adjusted_start = result.start;
-                            const adjusted_end = result.end;
-
-                            // Convert vm.Capture to []const u8
-                            var captures_list = try std.ArrayList([]const u8).initCapacity(allocator, result.captures.len);
-                            errdefer captures_list.deinit(allocator);
-
-                            for (result.captures) |cap| {
-                                try captures_list.append(allocator, cap.text);
-                            }
-
-                            const captures = try captures_list.toOwnedSlice(allocator);
-
-                            // Free the VM result
-                            allocator.free(result.captures);
-
-                            const match_result = Match{
-                                .slice = self.input[adjusted_start..adjusted_end],
-                                .start = adjusted_start,
-                                .end = adjusted_end,
-                                .captures = captures,
-                            };
-
-                            // Move past this match (avoid infinite loop on zero-width matches)
-                            self.pos = if (adjusted_end > adjusted_start) adjusted_end else adjusted_end + 1;
-
+                            const match_result = try buildMatchWithAllocator(allocator, virtual_machine.allocator, self.input, result);
+                            self.pos = if (result.end > result.start) result.end else self.regex.advanceEmpty(self.input, result.end);
                             return match_result;
                         }
-                    },
-                    .backtracking => {
-                        // Search initializes the input and one budget for all
-                        // candidate positions. Do not reuse stale search state
-                        // or reset the budget independently at each position.
+
+                        self.pos += 1;
+                    }
+                },
+                .backtracking => {
+                    if (self.pos <= self.input.len) {
                         if (try self.regex.findBacktracking(self.input, self.pos)) |result| {
                             var hit = result;
                             defer hit.deinit(self.regex.allocator);
-                            var captures_list = try std.ArrayList([]const u8).initCapacity(allocator, result.captures.len);
-                            errdefer captures_list.deinit(allocator);
-                            for (result.captures) |cap| {
-                                try captures_list.append(allocator, if (cap.matched) self.input[cap.start..cap.end] else "");
-                            }
-                            const captures = try captures_list.toOwnedSlice(allocator);
-                            self.pos = if (result.end > result.start) result.end else result.end + 1;
-                            return Match{
-                                .slice = self.input[result.start..result.end],
-                                .start = result.start,
-                                .end = result.end,
-                                .captures = captures,
-                            };
+                            const match_result = try buildBacktrackMatchWithAllocator(allocator, self.input, result);
+                            self.pos = if (result.end > result.start) result.end else self.regex.advanceEmpty(self.input, result.end);
+                            return match_result;
                         }
-                        self.done = true;
-                        return null;
-                    },
-                }
-
-                self.pos += 1;
+                    }
+                },
             }
 
             self.done = true;

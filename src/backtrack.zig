@@ -286,7 +286,8 @@ pub const BacktrackEngine = struct {
         self.input = input;
 
         const codepoint_search = self.flags.unicode or containsCodepointAtom(self.ast_root);
-        var pos: usize = @min(start, input.len);
+        if (start > input.len) return null;
+        var pos: usize = start;
         // One ReDoS step budget for the whole search, NOT per start position.
         // Resetting it each position let total backtracking reach
         // O(input.len * max_steps): on a large input that never matches, every

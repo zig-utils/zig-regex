@@ -2012,3 +2012,121 @@ test "regression: onepass nullable overlap and dot CR parity" {
         try std.testing.expect((try re.find("\r")) == null);
     }
 }
+
+test "regression: backtracking findAll/count preserves input context" {
+    const allocator = std.testing.allocator;
+    {
+        var re = try Regex.compile(allocator, "^(a)\\1");
+        defer re.deinit();
+        try std.testing.expectEqual(@as(usize, 1), try re.count("aaaa"));
+        const all = try re.findAll(allocator, "aaaa");
+        defer {
+            for (all) |*m| m.deinit(allocator);
+            allocator.free(all);
+        }
+        try std.testing.expectEqual(@as(usize, 1), all.len);
+        try std.testing.expectEqual(@as(usize, 0), all[0].start);
+        try std.testing.expectEqual(@as(usize, 2), all[0].end);
+    }
+    {
+        var re = try Regex.compile(allocator, "(?<=a)b");
+        defer re.deinit();
+        try std.testing.expectEqual(@as(usize, 2), try re.count("abab"));
+        const all = try re.findAll(allocator, "abab");
+        defer {
+            for (all) |*m| m.deinit(allocator);
+            allocator.free(all);
+        }
+        try std.testing.expectEqual(@as(usize, 2), all.len);
+        try std.testing.expectEqual(@as(usize, 1), all[0].start);
+        try std.testing.expectEqual(@as(usize, 3), all[1].start);
+    }
+    {
+        var re = try Regex.compile(allocator, "(?<!a)b");
+        defer re.deinit();
+        try std.testing.expectEqual(@as(usize, 1), try re.count("bab"));
+        const all = try re.findAll(allocator, "bab");
+        defer {
+            for (all) |*m| m.deinit(allocator);
+            allocator.free(all);
+        }
+        try std.testing.expectEqual(@as(usize, 1), all.len);
+        try std.testing.expectEqual(@as(usize, 0), all[0].start);
+    }
+}
+
+test "regression: findFrom returns null when start > input.len" {
+    const allocator = std.testing.allocator;
+    for ([_][]const u8{ "", "a*", "^", "$", "(a)\\1?" }) |pat| {
+        var re = try Regex.compile(allocator, pat);
+        defer re.deinit();
+        try std.testing.expect((try re.findFrom("abc", 4)) == null);
+        try std.testing.expect((try re.findFrom("", 1)) == null);
+    }
+}
+
+test "regression: findAll and MatchIterator populate captures_present and capture_spans" {
+    const allocator = std.testing.allocator;
+    {
+        var re = try Regex.compile(allocator, "(?<x>a)?b");
+        defer re.deinit();
+        const all = try re.findAll(allocator, "b");
+        defer {
+            for (all) |*m| m.deinit(allocator);
+            allocator.free(all);
+        }
+        try std.testing.expectEqual(@as(usize, 1), all.len);
+        try std.testing.expect(re.getNamedCapture(&all[0], "x") == null);
+
+        var it = re.iterator("b");
+        var m = (try it.next(allocator)) orelse return error.TestExpectedMatch;
+        defer m.deinit(allocator);
+        try std.testing.expect(re.getNamedCapture(&m, "x") == null);
+    }
+    {
+        var re = try Regex.compile(allocator, "(?<x>a)|(?<x>b)");
+        defer re.deinit();
+        const all = try re.findAll(allocator, "b");
+        defer {
+            for (all) |*m| m.deinit(allocator);
+            allocator.free(all);
+        }
+        try std.testing.expectEqual(@as(usize, 1), all.len);
+        try std.testing.expectEqualStrings("b", re.getNamedCapture(&all[0], "x") orelse return error.TestExpectedMatch);
+
+        var it = re.iterator("b");
+        var m = (try it.next(allocator)) orelse return error.TestExpectedMatch;
+        defer m.deinit(allocator);
+        try std.testing.expectEqualStrings("b", re.getNamedCapture(&m, "x") orelse return error.TestExpectedMatch);
+    }
+}
+
+test "regression: empty-match advancement preserves UTF-8 codepoint boundaries" {
+    const allocator = std.testing.allocator;
+    var re = try Regex.compile(allocator, "");
+    defer re.deinit();
+    const replaced = try re.replaceAll(allocator, "é", "-");
+    defer allocator.free(replaced);
+    try std.testing.expectEqualStrings("-é-", replaced);
+
+    var re_bytes = try Regex.compileWithFlags(allocator, "", .{ .bytes = true });
+    defer re_bytes.deinit();
+    try std.testing.expectEqual(@as(usize, 3), try re_bytes.count("é"));
+}
+
+test "regression: matcherWithScratchAllocator uses scratch allocator for VM captures" {
+    const allocator = std.testing.allocator;
+    var scratch_gpa = std.heap.DebugAllocator(.{}){};
+    defer std.debug.assert(scratch_gpa.deinit() == .ok);
+
+    var re = try Regex.compile(allocator, "(a+?)(b+)");
+    defer re.deinit();
+    var matcher = re.matcherWithScratchAllocator(scratch_gpa.allocator());
+    defer matcher.deinit();
+
+    var m = (try matcher.find("aaabb")) orelse return error.TestExpectedMatch;
+    defer m.deinit(allocator);
+    try std.testing.expectEqualStrings("aaabb", m.slice);
+    try std.testing.expectEqualStrings("aaa", m.captures[0]);
+    try std.testing.expectEqualStrings("bb", m.captures[1]);
+}
