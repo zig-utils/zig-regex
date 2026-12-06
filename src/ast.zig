@@ -158,7 +158,7 @@ pub const Node = struct {
         negated: bool = false,
         items: []const ClassItem,
 
-        pub const CaseFoldMode = enum { none, legacy, unicode };
+        pub const CaseFoldMode = enum { none, legacy, unicode, unicode_sets };
 
         /// The longest byte length the class matches at `input[start..]`, or null.
         /// Strings (`\q{...}`) and nested sets can consume multiple code points;
@@ -482,7 +482,7 @@ pub const Node = struct {
         }
         var raw_buf: [4]u21 = undefined;
         const raw = casefold_data.simpleFoldClass(cp, &raw_buf);
-        if (mode == .unicode) {
+        if (mode == .unicode or mode == .unicode_sets) {
             for (raw, 0..) |c, idx| out[idx] = c;
             return out[0..raw.len];
         }
@@ -518,6 +518,14 @@ pub const Node = struct {
             },
             .property => |p| {
                 if (fold_mode == .none) return u.matchesSpec(cp, p.spec) != p.negated;
+                if (fold_mode == .unicode_sets) {
+                    // ECMA-262 /iv: fold the positive property first, then complement.
+                    var eq_buf: [4]u21 = undefined;
+                    for (foldEquivalenceClass(cp, fold_mode, &eq_buf)) |cand| {
+                        if (u.matchesSpec(cand, p.spec)) return !p.negated;
+                    }
+                    return p.negated;
+                }
                 var eq_buf: [4]u21 = undefined;
                 for (foldEquivalenceClass(cp, fold_mode, &eq_buf)) |cand| {
                     if (u.matchesSpec(cand, p.spec) != p.negated) return true;
@@ -545,7 +553,7 @@ pub const Node = struct {
     pub fn canonicalizeKey(cp: u21, mode: ClassSet.CaseFoldMode) u21 {
         return switch (mode) {
             .none => cp,
-            .unicode => casefold_data.fold(cp),
+            .unicode, .unicode_sets => casefold_data.fold(cp),
             .legacy => if (cp > 0xFFFF or legacyCanonicalizeKeepsSelf(cp)) cp else casefold_data.fold(cp),
         };
     }

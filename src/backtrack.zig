@@ -4088,7 +4088,8 @@ pub const BacktrackEngine = struct {
 
     fn classSetCaseFoldMode(self: *const BacktrackEngine) ast.Node.ClassSet.CaseFoldMode {
         if (!self.flags.case_insensitive) return .none;
-        return if (self.flags.unicode or self.flags.unicode_sets) .unicode else .legacy;
+        if (self.flags.unicode_sets) return .unicode_sets;
+        return if (self.flags.unicode) .unicode else .legacy;
     }
 
     /// One character of a case-insensitive ECMAScript backreference: its
@@ -4109,7 +4110,7 @@ pub const BacktrackEngine = struct {
             return .{ .key = undecodable_key_base + b, .len = 1 };
         var cp: u21 = dec.codepoint;
         var len: usize = dec.len;
-        if (mode == .unicode and common.isHighSurrogate(cp) and i + len < hi) {
+        if ((mode == .unicode or mode == .unicode_sets) and common.isHighSurrogate(cp) and i + len < hi) {
             if (unicode_mod.decodeUtf8Lenient(self.input[i + len .. hi])) |low| {
                 if (common.isLowSurrogate(low.codepoint)) {
                     cp = 0x10000 + ((cp - 0xD800) << 10) + (low.codepoint - 0xDC00);
@@ -4136,7 +4137,7 @@ pub const BacktrackEngine = struct {
         if (start + dec.len != end) return .{ .key = undecodable_key_base + last, .len = 1 };
         var cp: u21 = dec.codepoint;
         var len: usize = dec.len;
-        if (mode == .unicode and common.isLowSurrogate(cp) and start >= lo + 3) {
+        if ((mode == .unicode or mode == .unicode_sets) and common.isLowSurrogate(cp) and start >= lo + 3) {
             if (unicode_mod.decodeUtf8Lenient(self.input[start - 3 .. start])) |high| {
                 if (high.len == 3 and common.isHighSurrogate(high.codepoint)) {
                     cp = 0x10000 + ((high.codepoint - 0xD800) << 10) + (cp - 0xDC00);

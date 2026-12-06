@@ -175,10 +175,10 @@ pub const Lexer = struct {
             's' => self.makeToken(.escape_s, 0),
             'S' => self.makeToken(.escape_S, 0),
             'b' => self.makeToken(.escape_b, 0),
-            'B' => self.makeToken(.escape_B, 0),
-            'A' => if (self.unicode_strict) RegexError.InvalidEscapeSequence else self.makeToken(.escape_A, 0),
-            'z' => if (self.unicode_strict) RegexError.InvalidEscapeSequence else self.makeToken(.escape_z, 0),
-            'Z' => if (self.unicode_strict) RegexError.InvalidEscapeSequence else self.makeToken(.escape_Z, 0),
+            'B' => if (self.in_class and !self.unicode_strict) self.makeToken(.literal, 'B') else self.makeToken(.escape_B, 0),
+            'A' => if (self.unicode_strict) RegexError.InvalidEscapeSequence else if (self.in_class) self.makeToken(.literal, 'A') else self.makeToken(.escape_A, 0),
+            'z' => if (self.unicode_strict) RegexError.InvalidEscapeSequence else if (self.in_class) self.makeToken(.literal, 'z') else self.makeToken(.escape_z, 0),
+            'Z' => if (self.unicode_strict) RegexError.InvalidEscapeSequence else if (self.in_class) self.makeToken(.literal, 'Z') else self.makeToken(.escape_Z, 0),
             'n' => self.makeToken(.escape_char, '\n'),
             't' => self.makeToken(.escape_char, '\t'),
             'r' => self.makeToken(.escape_char, '\r'),
@@ -196,10 +196,10 @@ pub const Lexer = struct {
                 return tok;
             },
             'k' => {
-                // ECMAScript named backreference `\k<name>` — recognized only with
-                // `[+NamedCaptureGroups]` or in `u`/`v` mode; otherwise a lone `\k`
-                // is the identity escape (literal `k`) under Annex B.
-                if (self.has_named_groups or self.unicode_strict) {
+                // ECMAScript named backreference `\k<name>` — recognized only outside
+                // character classes with `[+NamedCaptureGroups]` or in `u`/`v` mode;
+                // otherwise a lone `\k` is the identity escape (literal `k`) under Annex B.
+                if (!self.in_class and (self.has_named_groups or self.unicode_strict)) {
                     if (self.peek() != '<') return self.fail(RegexError.InvalidEscapeSequence, .invalid_escaped_character_for_unicode_pattern);
                     _ = self.advance();
                     const name_start = self.pos;
@@ -216,6 +216,7 @@ pub const Lexer = struct {
                     }
                     return self.fail(RegexError.UnexpectedEndOfPattern, .invalid_escaped_character_for_unicode_pattern);
                 }
+                if (self.unicode_strict) return self.fail(RegexError.InvalidEscapeSequence, .invalid_escaped_character_for_unicode_pattern);
                 return self.makeToken(.literal, 'k');
             },
             'f' => self.makeToken(.escape_char, 0x0C), // form feed
@@ -257,8 +258,8 @@ pub const Lexer = struct {
                 break :blk self.literalWithPending('\\', "c"); // Annex B: invalid \c is literal "\c"
             },
             'u' => if (self.bytes) RegexError.UnsupportedInBytesMode else try self.parseUnicodeEscape(), // \uHHHH or \u{...} → UTF-8 byte(s)
-            'p' => if (self.bytes) RegexError.UnsupportedInBytesMode else self.parsePropertyEscape(false),
-            'P' => if (self.bytes) RegexError.UnsupportedInBytesMode else self.parsePropertyEscape(true),
+            'p' => if (self.bytes) (if (self.peek() == '{') RegexError.UnsupportedInBytesMode else self.makeToken(.literal, 'p')) else self.parsePropertyEscape(false),
+            'P' => if (self.bytes) (if (self.peek() == '{') RegexError.UnsupportedInBytesMode else self.makeToken(.literal, 'P')) else self.parsePropertyEscape(true),
             '\\', '.', '*', '+', '?', '|', '(', ')', '[', ']', '{', '}', '^', '$', '/' => {
                 // Literal escape of special characters
                 return self.makeToken(.literal, c);
@@ -557,8 +558,20 @@ pub const Parser = struct {
     /// Maximum nesting depth to prevent stack overflow from patterns like (((((...
     pub const MAX_NESTING_DEPTH: usize = 512;
 
+    /// Skip a POSIX `[:name:]` class atom when already positioned at `[` inside `[...]`.
+    fn skipPosixInClass(pattern: []const u8, pos: usize) ?usize {
+        if (pos + 2 >= pattern.len or pattern[pos] != '[' or pattern[pos + 1] != ':') return null;
+        var j = pos + 2;
+        const limit = @min(pattern.len, pos + 2 + 16);
+        while (j + 1 < pattern.len and j < limit) : (j += 1) {
+            if (pattern[j] == ':' and pattern[j + 1] == ']') return j + 1;
+            if (!std.ascii.isLower(pattern[j])) return null;
+        }
+        return null;
+    }
+
     /// Pre-scan for `(?<name>…)` (the `[+NamedCaptureGroups]` decision), skipping
-    /// `\`-escapes, character classes, and the `(?<=`/`(?<!` lookbehinds.
+    /// `\`-escapes, character classes (including POSIX `[:...:]`), and `(?<=`/`(?<!`.
     fn scanForNamedGroups(pattern: []const u8) bool {
         var i: usize = 0;
         var in_class = false;
@@ -569,6 +582,12 @@ pub const Parser = struct {
                 continue;
             }
             if (in_class) {
+                if (c == '[') {
+                    if (skipPosixInClass(pattern, i)) |end_idx| {
+                        i = end_idx;
+                        continue;
+                    }
+                }
                 if (c == ']') in_class = false;
                 continue;
             }
@@ -598,6 +617,12 @@ pub const Parser = struct {
                 continue;
             }
             if (in_class) {
+                if (c == '[') {
+                    if (skipPosixInClass(pattern, i)) |end_idx| {
+                        i = end_idx;
+                        continue;
+                    }
+                }
                 if (c == ']') in_class = false;
                 continue;
             }
@@ -822,12 +847,14 @@ pub const Parser = struct {
         const saved_scope = .{ self.scope_mod, self.scope_extended, self.scope_swap_greedy };
         const entry_extended = self.extended;
         const entry_swap_greedy = self.swap_greedy;
+        const entry_case_insensitive = self.case_insensitive;
         self.scope_mod = null;
         self.scope_extended = null;
         self.scope_swap_greedy = null;
         defer {
             self.scope_mod, self.scope_extended, self.scope_swap_greedy = saved_scope;
             self.setParseFlags(entry_extended, entry_swap_greedy);
+            self.case_insensitive = entry_case_insensitive;
         }
 
         var left = try self.parseConcat();
@@ -839,6 +866,9 @@ pub const Parser = struct {
             // the next token is lexed, match-time ones as a group around it.
             const branch_mod = self.scope_mod;
             self.setParseFlags(self.scope_extended orelse entry_extended, self.scope_swap_greedy orelse entry_swap_greedy);
+            if (branch_mod) |mod| {
+                if (mod.i) |ci| self.case_insensitive = ci;
+            }
             try self.advance(); // consume |
             var right = try self.parseConcat();
             const span = common.Span.init(start, self.current_token.span.end);
@@ -1126,9 +1156,14 @@ pub const Parser = struct {
                 used = 3;
             }
         }
-        const encoded_len = std.unicode.utf8Encode(value, res.head[0..4]) catch 1;
-        if (encoded_len == 1 and value >= 0x80) res.head[0] = value;
-        res.head_len = encoded_len;
+        if (self.bytes) {
+            res.head[0] = value;
+            res.head_len = 1;
+        } else {
+            const encoded_len = std.unicode.utf8Encode(value, res.head[0..4]) catch 1;
+            if (encoded_len == 1 and value >= 0x80) res.head[0] = value;
+            res.head_len = encoded_len;
+        }
         res.tail = digits[used..];
         return res;
     }
@@ -1310,10 +1345,17 @@ pub const Parser = struct {
                 const group_mod: ?ast.Node.FlagDelta = null;
 
                 if (self.current_token.token_type == .question) {
+                    const q_end = self.current_token.span.end;
                     try self.advance(); // consume ?
 
+                    // Group introducers must be an unescaped raw ASCII byte
+                    // immediately following `?` (reject `(?\:a)` and `(? :a)` under /x).
+                    const adjacent_raw = self.current_token.token_type == .literal and
+                        self.current_token.span.start == q_end and
+                        self.current_token.span.end == q_end + 1;
+
                     // Check what follows the ?
-                    if (self.current_token.token_type == .literal) {
+                    if (adjacent_raw) {
                         if (self.current_token.value == ':') {
                             // Non-capturing group (?:...)
                             try self.advance(); // consume :
@@ -1348,8 +1390,12 @@ pub const Parser = struct {
                             // `=`, `!` and `<`, so `P` is a syntax error there.
                             if (self.ecmascript)
                                 return self.fail(RegexError.UnexpectedCharacter, .unrecognized_character_after_group_start);
+                            const p_end = self.current_token.span.end;
                             try self.advance(); // consume P
-                            if (self.current_token.token_type == .literal and self.current_token.value == '=') {
+                            const p_adj = self.current_token.token_type == .literal and
+                                self.current_token.span.start == p_end and
+                                self.current_token.span.end == p_end + 1;
+                            if (p_adj and self.current_token.value == '=') {
                                 // Python/PCRE named backreference (?P=name), the
                                 // same as \k<name>.
                                 const name_start = self.current_token.span.start + 1;
@@ -1368,7 +1414,7 @@ pub const Parser = struct {
                                 try self.advance();
                                 return ast.Node.createBackreference(self.allocator, 0, name, span);
                             }
-                            if (self.current_token.token_type != .literal or self.current_token.value != '<') {
+                            if (!p_adj or self.current_token.value != '<') {
                                 return self.fail(RegexError.UnexpectedCharacter, .unrecognized_character_after_group_start);
                             }
                             try self.advance(); // consume <
@@ -1378,18 +1424,22 @@ pub const Parser = struct {
                         } else if (self.current_token.value == '<') {
                             // Check if it's lookbehind or named group
                             // Need to peek ahead to distinguish (?<=...) from (?<name>...)
+                            const lt_end = self.current_token.span.end;
                             const saved_pos = self.lexer.pos;
                             const saved_token = self.current_token;
                             try self.advance(); // consume <
+                            const lt_adj = self.current_token.token_type == .literal and
+                                self.current_token.span.start == lt_end and
+                                self.current_token.span.end == lt_end + 1;
 
-                            if (self.current_token.token_type == .literal and self.current_token.value == '=') {
+                            if (lt_adj and self.current_token.value == '=') {
                                 // Positive lookbehind (?<=...)
                                 try self.advance(); // consume =
                                 const child = try self.parseAlternation();
                                 errdefer child.destroy(self.allocator);
                                 try self.expectWithReason(.rparen, .missing_closing_parenthesis);
                                 return ast.Node.createLookbehind(self.allocator, child, true, span);
-                            } else if (self.current_token.token_type == .literal and self.current_token.value == '!') {
+                            } else if (lt_adj and self.current_token.value == '!') {
                                 // Negative lookbehind (?<!...)
                                 try self.advance(); // consume !
                                 const child = try self.parseAlternation();
@@ -1865,14 +1915,20 @@ pub const Parser = struct {
     /// Read one code point at `i`, resolving escapes. Returns null if the next
     /// token isn't a plain character (i.e. it's `]`, `[`, or a class escape that
     /// the operand parser handles).
-    fn isClassIdentityEscape(c: u8) bool {
+    fn isClassIdentityEscape(c: u8, unicode_sets: bool) bool {
+        if (unicode_sets) {
+            switch (c) {
+                '&', '!', '#', '%', ',', ':', ';', '<', '=', '>', '@', '`', '~' => return true,
+                else => {},
+            }
+        }
         return switch (c) {
             '^', '$', '\\', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|', '/', '-' => true,
             else => false,
         };
     }
 
-    fn readClassCp(input: []const u8, i: *usize, unicode_strict: bool) RegexError!?u21 {
+    fn readClassCp(input: []const u8, i: *usize, unicode_strict: bool, unicode_sets: bool) RegexError!?u21 {
         if (i.* >= input.len) return null;
         const c = input[i.*];
         if (c == ']' or c == '[') return null;
@@ -1901,13 +1957,28 @@ pub const Parser = struct {
                     i.* += 2;
                     return 0x0B;
                 },
-                '0' => {
-                    if (unicode_strict and i.* + 2 < input.len and std.ascii.isDigit(input[i.* + 2]))
-                        return RegexError.InvalidEscapeSequence;
+                '0'...'7' => {
+                    if (unicode_strict) {
+                        if (e != '0' or (i.* + 2 < input.len and std.ascii.isDigit(input[i.* + 2])))
+                            return RegexError.InvalidEscapeSequence;
+                        i.* += 2;
+                        return 0;
+                    }
+                    // Annex B LegacyOctalEscapeSequence inside [...]: up to 3
+                    // octal digits with value <= 0xFF.
+                    var val: u21 = e - '0';
                     i.* += 2;
-                    return 0;
+                    if (i.* < input.len and input[i.*] >= '0' and input[i.*] <= '7') {
+                        val = val * 8 + (input[i.*] - '0');
+                        i.* += 1;
+                        if (e <= '3' and i.* < input.len and input[i.*] >= '0' and input[i.*] <= '7') {
+                            val = val * 8 + (input[i.*] - '0');
+                            i.* += 1;
+                        }
+                    }
+                    return val;
                 },
-                '1'...'9' => {
+                '8', '9' => {
                     if (unicode_strict) return RegexError.InvalidEscapeSequence;
                     i.* += 2;
                     return e;
@@ -1928,11 +1999,13 @@ pub const Parser = struct {
                 },
                 'x' => {
                     i.* += 2;
-                    return classHex(input, i, 2) orelse return RegexError.InvalidEscapeSequence;
+                    if (classHex(input, i, 2)) |cp| return cp;
+                    if (unicode_strict) return RegexError.InvalidEscapeSequence;
+                    return 'x';
                 },
                 'u' => {
                     i.* += 2;
-                    if (i.* < input.len and input[i.*] == '{') {
+                    if (unicode_strict and i.* < input.len and input[i.*] == '{') {
                         i.* += 1;
                         var cp: u32 = 0;
                         var any = false;
@@ -1946,7 +2019,10 @@ pub const Parser = struct {
                         i.* += 1; // consume }
                         return @intCast(cp);
                     }
-                    const cp = classHex(input, i, 4) orelse return RegexError.InvalidEscapeSequence;
+                    const cp = classHex(input, i, 4) orelse {
+                        if (unicode_strict) return RegexError.InvalidEscapeSequence;
+                        return 'u';
+                    };
                     // In Unicode mode a `\uLEAD\uTRAIL` surrogate pair combines
                     // into one astral code point (UTF16Decode) — e.g. the class
                     // `[𝌆]` is the single code point U+1D306.
@@ -1965,7 +2041,7 @@ pub const Parser = struct {
                 },
                 else => {
                     // Identity escape of a syntax character.
-                    if (unicode_strict and !isClassIdentityEscape(e))
+                    if (unicode_strict and !isClassIdentityEscape(e, unicode_sets))
                         return RegexError.InvalidEscapeSequence;
                     i.* += 2;
                     return e;
@@ -2215,11 +2291,13 @@ pub const Parser = struct {
             name = name[1..];
             if (name.len == 0) return self.fail(RegexError.InvalidEscapeSequence, .invalid_property_expression);
         }
-        if (self.unicode_sets and lhs == null) if (try self.stringPropertyItem(name)) |item| {
+        if (self.unicode_sets and lhs == null and isStringPropertyName(name)) {
             // A property of strings can't be complemented (`\P{...}`).
+            // Check `neg` BEFORE materializing the string set so `\P{RGI_Emoji}`
+            // never leaks thousands of allocations.
             if (neg) return RegexError.UnexpectedCharacter;
-            return item;
-        };
+            return (try self.stringPropertyItem(name)).?;
+        }
         const spec = unicode.resolveProperty(lhs, name, self.unicode or self.unicode_sets) orelse return self.fail(RegexError.InvalidEscapeSequence, .invalid_property_expression);
         return .{ .property = .{ .spec = spec, .negated = neg } };
     }
@@ -2238,7 +2316,7 @@ pub const Parser = struct {
             var cps: std.ArrayList(u21) = .empty;
             defer cps.deinit(self.allocator);
             while (i.* < input.len and input[i.*] != '|' and input[i.*] != '}') {
-                const cp = (try readClassCp(input, i, true)) orelse return RegexError.UnexpectedCharacter;
+                const cp = (try readClassCp(input, i, true, true)) orelse return RegexError.UnexpectedCharacter;
                 try cps.append(self.allocator, cp);
             }
             try self.appendOwnedClassItem(&alts, .{ .string = try cps.toOwnedSlice(self.allocator) });
@@ -2270,17 +2348,34 @@ pub const Parser = struct {
 
     fn classItemMayContainString(item: ast.Node.ClassItem) bool {
         return switch (item) {
-            .string => true,
+            .string => |s| s.len != 1,
             .nested => |set| classSetMayContainString(set),
             .range, .property => false,
         };
     }
 
+    fn itemsMayContainString(items: []const ast.Node.ClassItem, op: ast.Node.ClassOp) bool {
+        if (items.len == 0) return false;
+        return switch (op) {
+            .union_ => blk: {
+                for (items) |item| {
+                    if (classItemMayContainString(item)) break :blk true;
+                }
+                break :blk false;
+            },
+            .intersection => blk: {
+                for (items) |item| {
+                    if (!classItemMayContainString(item)) break :blk false;
+                }
+                break :blk true;
+            },
+            .difference => classItemMayContainString(items[0]),
+        };
+    }
+
     fn classSetMayContainString(set: *const ast.Node.ClassSet) bool {
-        for (set.items) |item| {
-            if (classItemMayContainString(item)) return true;
-        }
-        return false;
+        if (set.negated) return false;
+        return itemsMayContainString(set.items, set.op);
     }
 
     fn parseSetOperand(self: *Parser, input: []const u8, i: *usize) RegexError!ast.Node.ClassItem {
@@ -2312,14 +2407,19 @@ pub const Parser = struct {
         if (isClassSetSyntaxChar(c)) return RegexError.UnexpectedCharacter;
         if (i.* + 1 < input.len and input[i.* + 1] == c and isClassSetReservedDoublePunctuator(c))
             return RegexError.UnexpectedCharacter;
-        const lo = (try readClassCp(input, i, true)) orelse return RegexError.InvalidCharacterClass;
+        const lo = (try readClassCp(input, i, true, true)) orelse return RegexError.InvalidCharacterClass;
         // A range `lo-hi`, but only when `-` is followed by a real character (a
         // double `-` is the difference operator, a trailing `-` is a literal).
         if (i.* < input.len and input[i.*] == '-' and i.* + 1 < input.len and
             input[i.* + 1] != '-' and input[i.* + 1] != ']')
         {
             i.* += 1; // consume -
-            const hi = (try readClassCp(input, i, true)) orelse return RegexError.InvalidCharacterClass;
+            if (i.* >= input.len) return RegexError.InvalidCharacterClass;
+            const hc = input[i.*];
+            if (isClassSetSyntaxChar(hc)) return RegexError.UnexpectedCharacter;
+            if (i.* + 1 < input.len and input[i.* + 1] == hc and isClassSetReservedDoublePunctuator(hc))
+                return RegexError.UnexpectedCharacter;
+            const hi = (try readClassCp(input, i, true, true)) orelse return RegexError.InvalidCharacterClass;
             if (hi < lo) return RegexError.InvalidCharacterClass;
             return .{ .range = .{ .lo = lo, .hi = hi } };
         }
@@ -2363,10 +2463,8 @@ pub const Parser = struct {
             }
         }
 
-        if (negated) {
-            for (items.items) |item| {
-                if (classItemMayContainString(item)) return RegexError.UnexpectedCharacter;
-            }
+        if (negated and itemsMayContainString(items.items, op)) {
+            return RegexError.UnexpectedCharacter;
         }
 
         return self.finishClassSet(&items, op, negated);
@@ -2390,13 +2488,13 @@ pub const Parser = struct {
     }
 
     fn parseUnicodeClassAtom(self: *Parser, input: []const u8, i: *usize, unicode_strict: bool) RegexError!ast.Node.ClassItem {
-        if (i.* < input.len and input[i.*] == '[' and i.* + 1 < input.len and input[i.* + 1] == ':') {
-            var end = i.* + 2;
-            while (end + 1 < input.len and input[end] != ']' and !(input[end] == ':' and input[end + 1] == ']')) : (end += 1) {}
-            if (end + 1 >= input.len or input[end] != ':') return RegexError.InvalidCharacterClass;
-            const item = try self.byteClassItem(try self.getPosixClass(input[i.* + 2 .. end]));
-            i.* = end + 2;
-            return item;
+        if (!self.ecmascript and i.* + 1 < input.len and input[i.*] == '[' and input[i.* + 1] == ':') {
+            if (skipPosixInClass(input, i.*)) |end_bracket| {
+                const name = input[i.* + 2 .. end_bracket - 1];
+                const item = try self.byteClassItem(try self.getPosixClass(name));
+                i.* = end_bracket + 1;
+                return item;
+            }
         }
 
         // ClassAtomNoDash permits an unescaped `[` in ordinary character
@@ -2414,12 +2512,17 @@ pub const Parser = struct {
                     i.* += 2;
                     return self.builtinClassItem(e);
                 },
-                'p', 'P' => return self.propertyClassItem(input, i),
+                'p', 'P' => {
+                    if (i.* + 2 < input.len and input[i.* + 2] == '{') return self.propertyClassItem(input, i);
+                    if (unicode_strict) return self.fail(RegexError.InvalidEscapeSequence, .invalid_property_expression);
+                    i.* += 2;
+                    return .{ .range = .{ .lo = e, .hi = e } };
+                },
                 else => {},
             }
         }
 
-        const cp = (try readClassCp(input, i, unicode_strict)) orelse return RegexError.InvalidCharacterClass;
+        const cp = (try readClassCp(input, i, unicode_strict, false)) orelse return RegexError.InvalidCharacterClass;
         return .{ .range = .{ .lo = cp, .hi = cp } };
     }
 
@@ -2440,28 +2543,45 @@ pub const Parser = struct {
             items.deinit(self.allocator);
         }
 
+        const unicode_strict = self.unicode or self.unicode_sets;
         while (i < input.len and input[i] != ']') {
-            const item = try self.parseUnicodeClassAtom(input, &i, self.unicode or self.unicode_sets);
+            const item = try self.parseUnicodeClassAtom(input, &i, unicode_strict);
             if (i < input.len and input[i] == '-' and i + 1 < input.len and input[i + 1] != ']') {
                 switch (item) {
                     .range => |lo| if (lo.lo == lo.hi) {
                         i += 1;
-                        const hi_item = try self.parseUnicodeClassAtom(input, &i, self.unicode or self.unicode_sets);
+                        const hi_item = try self.parseUnicodeClassAtom(input, &i, unicode_strict);
                         switch (hi_item) {
                             .range => |hi| if (hi.lo == hi.hi) {
                                 if (hi.lo < lo.lo) return self.fail(RegexError.InvalidCharacterClass, .range_out_of_order_in_character_class);
                                 try items.append(self.allocator, .{ .range = .{ .lo = lo.lo, .hi = hi.lo } });
                                 continue;
+                            } else if (!unicode_strict) {
+                                try items.append(self.allocator, item);
+                                try items.append(self.allocator, .{ .range = .{ .lo = '-', .hi = '-' } });
+                                try self.appendOwnedClassItem(&items, hi_item);
+                                continue;
                             } else return self.fail(RegexError.InvalidCharacterClass, .invalid_range_in_character_class_for_unicode_pattern),
                             else => {
+                                if (!unicode_strict) {
+                                    errdefer self.destroyClassItem(hi_item);
+                                    try items.append(self.allocator, item);
+                                    try items.append(self.allocator, .{ .range = .{ .lo = '-', .hi = '-' } });
+                                    try self.appendOwnedClassItem(&items, hi_item);
+                                    continue;
+                                }
                                 self.destroyClassItem(hi_item);
                                 return self.fail(RegexError.InvalidCharacterClass, .invalid_range_in_character_class_for_unicode_pattern);
                             },
                         }
-                    } else {},
-                    else => {
-                        self.destroyClassItem(item);
+                    } else if (unicode_strict) {
                         return self.fail(RegexError.InvalidCharacterClass, .invalid_range_in_character_class_for_unicode_pattern);
+                    },
+                    else => {
+                        if (unicode_strict) {
+                            self.destroyClassItem(item);
+                            return self.fail(RegexError.InvalidCharacterClass, .invalid_range_in_character_class_for_unicode_pattern);
+                        }
                     },
                 }
             }
@@ -2489,7 +2609,7 @@ pub const Parser = struct {
         while (i < input.len and input[i] != ']') : (i += 1) {
             if (input[i] == '\\' and i + 1 < input.len) {
                 const e = input[i + 1];
-                if (e == 'p' or e == 'P') return true;
+                if ((e == 'p' or e == 'P') and i + 2 < input.len and input[i + 2] == '{') return true;
                 i += 1;
             }
         }
@@ -2559,46 +2679,36 @@ pub const Parser = struct {
             // We need to look ahead in the raw input, not the tokenized stream
             const current_pos = self.current_token.span.start;
 
-            if (current_pos + 1 < self.lexer.input.len and
+            if (!self.ecmascript and current_pos + 1 < self.lexer.input.len and
                 self.lexer.input[current_pos] == '[' and
                 self.lexer.input[current_pos + 1] == ':')
             {
+                if (skipPosixInClass(self.lexer.input, current_pos)) |end_bracket| {
+                    const class_name = self.lexer.input[current_pos + 2 .. end_bracket - 1];
+                    self.lexer.pos = end_bracket + 1;
+                    self.current_token = try self.lexer.next();
 
-                // Find the closing :]
-                var found_posix = false;
-                var i = current_pos + 2;
-                while (i + 1 < self.lexer.input.len) : (i += 1) {
-                    if (self.lexer.input[i] == ']') break;
-                    if (self.lexer.input[i] == ':' and self.lexer.input[i + 1] == ']') {
-                        // Found [:name:]
-                        const class_name = self.lexer.input[current_pos + 2 .. i];
-
-                        // Skip to the character AFTER ':]' which should be the outer ']' or more chars
-                        // We want the lexer to be positioned so that the NEXT token read will be correct
-                        self.lexer.pos = i + 2; // Position after ':]'
-                        // Since we're in the middle of parseCharClass, manually get next token
-                        // This will be either ']' (end of class) or another character
-                        self.current_token = try self.lexer.next();
-
-                        // Add the POSIX class ranges
-                        const posix_class = try self.getPosixClass(class_name);
-                        for (posix_class.ranges) |range| {
-                            try ranges.append(self.allocator, range);
-                        }
-                        found_posix = true;
-                        break;
+                    const posix_class = try self.getPosixClass(class_name);
+                    for (posix_class.ranges) |range| {
+                        try ranges.append(self.allocator, range);
                     }
+                    continue;
                 }
-
-                if (found_posix) {
-                    continue; // Successfully parsed POSIX class, continue to next iteration
-                }
-
                 // Not a complete POSIX class, fall through to treat [ as literal
             }
 
-            const first_char = self.getCharClassChar() orelse {
-                return RegexError.InvalidCharacterClass;
+            const first_char: u8 = blk: {
+                if (self.peek() == .backref and !self.unicode and !self.unicode_sets and self.current_token.name == null) {
+                    const fb = self.decimalEscapeFallback(self.current_token);
+                    if (fb.head_len == 0) return RegexError.InvalidCharacterClass;
+                    const total = fb.head_len + fb.tail.len;
+                    for (0..total - 1) |k| {
+                        const b = if (k < fb.head_len) fb.head[k] else fb.tail[k - fb.head_len];
+                        try ranges.append(self.allocator, common.CharRange.init(b, b));
+                    }
+                    break :blk if (fb.tail.len > 0) fb.tail[fb.tail.len - 1] else fb.head[fb.head_len - 1];
+                }
+                break :blk self.getCharClassChar() orelse return RegexError.InvalidCharacterClass;
             };
             try self.advance();
 
@@ -2617,12 +2727,25 @@ pub const Parser = struct {
                     try ranges.append(self.allocator, common.CharRange.init('-', '-'));
                 } else {
                     // It's a range
-                    const second_char = self.getCharClassChar() orelse {
-                        // Not a single char (e.g. shorthand `\d`): keep `-` as literal;
-                        // `self.current_token` is already the token after `-`.
-                        try ranges.append(self.allocator, common.CharRange.init(first_char, first_char));
-                        try ranges.append(self.allocator, common.CharRange.init('-', '-'));
-                        continue;
+                    var trailing_fb: ?DecimalFallback = null;
+                    const second_char: u8 = blk: {
+                        if (self.peek() == .backref and !self.unicode and !self.unicode_sets and self.current_token.name == null) {
+                            const fb = self.decimalEscapeFallback(self.current_token);
+                            if (fb.head_len == 0) {
+                                try ranges.append(self.allocator, common.CharRange.init(first_char, first_char));
+                                try ranges.append(self.allocator, common.CharRange.init('-', '-'));
+                                continue;
+                            }
+                            trailing_fb = fb;
+                            break :blk fb.head[0];
+                        }
+                        break :blk self.getCharClassChar() orelse {
+                            // Not a single char (e.g. shorthand `\d`): keep `-` as literal;
+                            // `self.current_token` is already the token after `-`.
+                            try ranges.append(self.allocator, common.CharRange.init(first_char, first_char));
+                            try ranges.append(self.allocator, common.CharRange.init('-', '-'));
+                            continue;
+                        };
                     };
                     try self.advance();
 
@@ -2637,6 +2760,10 @@ pub const Parser = struct {
                     if ((self.bytes or (first_char < 0x80 and second_char < 0x80)) and first_char > second_char)
                         return self.fail(RegexError.InvalidCharacterClass, .range_out_of_order_in_character_class);
                     try ranges.append(self.allocator, common.CharRange.init(first_char, second_char));
+                    if (trailing_fb) |fb| {
+                        for (fb.head[1..fb.head_len]) |b| try ranges.append(self.allocator, common.CharRange.init(b, b));
+                        for (fb.tail) |b| try ranges.append(self.allocator, common.CharRange.init(b, b));
+                    }
                 }
             } else {
                 // Single character
@@ -2818,4 +2945,88 @@ test "parser tree ownership is exhaustive-allocation-failure safe" {
             defer result.deinit();
         }
     }.run, .{});
+}
+
+test "parser: /v string property complement does not leak, /v punctuators & MayContainStrings, Annex B escapes" {
+    const allocator = std.testing.allocator;
+
+    // 1. \P{RGI_Emoji} under /v must fail without leaking string allocations.
+    {
+        var p = try Parser.init(allocator, "[\\P{RGI_Emoji}]");
+        p.unicode_sets = true;
+        p.ecmascript = true;
+        try std.testing.expectError(RegexError.UnexpectedCharacter, p.parse());
+    }
+
+    // 2. /v ClassSetReservedPunctuator identity escapes (&, ~, !, etc.)
+    {
+        var p = try Parser.init(allocator, "[\\&\\~\\!]");
+        p.unicode_sets = true;
+        p.ecmascript = true;
+        var tree = try p.parse();
+        defer tree.deinit();
+        try std.testing.expect(tree.root.data.class_set.matches('&', false));
+        try std.testing.expect(tree.root.data.class_set.matches('~', false));
+        try std.testing.expect(tree.root.data.class_set.matches('!', false));
+    }
+
+    // 3. /v MayContainStrings: single-cp \q{a}, intersection & difference complements.
+    {
+        for ([_][]const u8{ "[^\\q{a}]", "[^[\\q{ab}]&&[a-z]]", "[^[a-z]--[\\q{ab}]]" }) |pat| {
+            var p = try Parser.init(allocator, pat);
+            p.unicode_sets = true;
+            p.ecmascript = true;
+            var tree = try p.parse();
+            defer tree.deinit();
+        }
+        var p_bad = try Parser.init(allocator, "[^\\q{ab}]");
+        p_bad.unicode_sets = true;
+        p_bad.ecmascript = true;
+        try std.testing.expectError(RegexError.UnexpectedCharacter, p_bad.parse());
+    }
+
+    // 4. /iv negated property folds before complementing: [\P{Ll}]/iv rejects both 'a' and 'A'.
+    {
+        var p = try Parser.init(allocator, "[\\P{Ll}]");
+        p.unicode_sets = true;
+        p.case_insensitive = true;
+        p.ecmascript = true;
+        var tree = try p.parse();
+        defer tree.deinit();
+        try std.testing.expect(!tree.root.data.class_set.matchesMode('a', .unicode_sets));
+        try std.testing.expect(!tree.root.data.class_set.matchesMode('A', .unicode_sets));
+        try std.testing.expect(tree.root.data.class_set.matchesMode('1', .unicode_sets));
+    }
+
+    // 5. Annex B class escapes: [\89], [\k\A\z\Z\B], [\p], [a-\s]
+    {
+        var p = try Parser.init(allocator, "[\\89]");
+        var tree = try p.parse();
+        defer tree.deinit();
+        try std.testing.expect(tree.root.data.char_class.matches('8'));
+        try std.testing.expect(tree.root.data.char_class.matches('9'));
+    }
+    {
+        var p = try Parser.init(allocator, "[\\k\\A\\z\\Z\\B\\p]");
+        var tree = try p.parse();
+        defer tree.deinit();
+        for ("kAzZBp") |ch| try std.testing.expect(tree.root.data.char_class.matches(ch));
+    }
+    {
+        var p = try Parser.init(allocator, "[a-\\s]");
+        var tree = try p.parse();
+        defer tree.deinit();
+        try std.testing.expect(tree.root.data.class_set.matches('a', false));
+        try std.testing.expect(tree.root.data.class_set.matches('-', false));
+        try std.testing.expect(tree.root.data.class_set.matches(' ', false));
+    }
+
+    // 6. Escaped group introducer (?\:a) must be rejected.
+    {
+        var p = try Parser.init(allocator, "(?\\:a)");
+        try std.testing.expectError(RegexError.UnexpectedCharacter, p.parse());
+    }
+
+    // 7. scanForNamedGroups/countCaptures ignore parens inside POSIX classes.
+    try std.testing.expectEqual(@as(usize, 0), Parser.countCaptures("[[:alpha:](x)]"));
 }
