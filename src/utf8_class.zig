@@ -72,7 +72,7 @@ pub fn caseInvariant(set: *const ClassSet) bool {
     for (folds.fold_ranges) |range| {
         var cp = range.start;
         while (cp <= range.end) : (cp += 1) {
-            const folded = ast.Node.canonicalizeKey(cp, .unicode);
+            const folded: u21 = @intCast(@as(i32, cp) + range.delta);
             if (set.matchesMode(cp, .none) != set.matchesMode(folded, .none)) return false;
         }
     }
@@ -224,6 +224,20 @@ fn encodeRange(allocator: std.mem.Allocator, out: *std.ArrayList(Utf8Seq), lo: u
         }
     }
 
+    // Single-byte ASCII ranges have no continuation bytes and never need splitting.
+    if (hi <= 0x7F) {
+        try out.append(allocator, .{
+            .len = 1,
+            .ranges = .{
+                .{ .lo = @intCast(lo), .hi = @intCast(hi) },
+                undefined,
+                undefined,
+                undefined,
+            },
+        });
+        return;
+    }
+
     // Same length: split so each continuation byte spans a full 0x80..0xBF run.
     var i: u5 = 1;
     while (i < 4) : (i += 1) {
@@ -263,10 +277,18 @@ fn encodeSurrogateRange(allocator: std.mem.Allocator, out: *std.ArrayList(Utf8Se
     encodeWtf8Surrogate(hi, &hb);
 
     if (lb[1] != hb[1]) {
-        const lo_group_end = (lo & ~@as(u21, 0x3F)) | 0x3F;
-        try encodeSurrogateRange(allocator, out, lo, lo_group_end);
-        try encodeSurrogateRange(allocator, out, lo_group_end + 1, hi);
-        return;
+        if ((lo & 0x3F) != 0) {
+            const lo_group_end = (lo & ~@as(u21, 0x3F)) | 0x3F;
+            try encodeSurrogateRange(allocator, out, lo, lo_group_end);
+            try encodeSurrogateRange(allocator, out, lo_group_end + 1, hi);
+            return;
+        }
+        if ((hi & 0x3F) != 0x3F) {
+            const hi_group_start = hi & ~@as(u21, 0x3F);
+            try encodeSurrogateRange(allocator, out, lo, hi_group_start - 1);
+            try encodeSurrogateRange(allocator, out, hi_group_start, hi);
+            return;
+        }
     }
 
     try out.append(allocator, .{
@@ -422,4 +444,30 @@ test "nested complements are unioned after complement and remain allocation safe
         }
         try testing.checkAllAllocationFailures(testing.allocator, Probe.run, .{&outer});
     }
+}
+
+test "surrogate and ASCII ranges emit minimal sequences" {
+    // Full surrogate range collapses to 1 sequence [ED][A0..BF][80..BF] (was 32).
+    const full_surr = try toUtf8Sequences(testing.allocator, &.{.{ .lo = SURROGATE_LO, .hi = SURROGATE_HI }});
+    defer testing.allocator.free(full_surr);
+    try testing.expectEqual(@as(usize, 1), full_surr.len);
+    for (SURROGATE_LO..SURROGATE_HI + 1) |cp| {
+        try testing.expect(seqsMatch(full_surr, @intCast(cp)));
+    }
+
+    // Partial surrogate range emits <= 3 sequences and matches exact bounds.
+    const part_surr = try toUtf8Sequences(testing.allocator, &.{.{ .lo = 0xD810, .hi = 0xD920 }});
+    defer testing.allocator.free(part_surr);
+    try testing.expect(part_surr.len <= 3);
+    for (SURROGATE_LO..SURROGATE_HI + 1) |cp| {
+        const expected = cp >= 0xD810 and cp <= 0xD920;
+        try testing.expectEqual(expected, seqsMatch(part_surr, @intCast(cp)));
+    }
+
+    // ASCII range crossing 0x3F/0x40 stays unsplit (1 sequence, was 2).
+    const ascii = try toUtf8Sequences(testing.allocator, &.{.{ .lo = 0x20, .hi = 0x7E }});
+    defer testing.allocator.free(ascii);
+    try testing.expectEqual(@as(usize, 1), ascii.len);
+    try testing.expectEqual(@as(u8, 0x20), ascii[0].ranges[0].lo);
+    try testing.expectEqual(@as(u8, 0x7E), ascii[0].ranges[0].hi);
 }

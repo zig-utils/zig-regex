@@ -897,11 +897,38 @@ pub const Compiler = struct {
         const start = try self.nfa.addState();
         const accept = try self.nfa.addState();
 
+        // Share common UTF-8 continuation suffix chains ([80..BF]^1..3 -> accept).
+        // `cont_suffix[k]` is a state that accepts `k` continuation bytes then `accept`.
+        var cont_suffix: [4]?StateId = .{ accept, null, null, null };
+
         for (seqs) |seq| {
+            // Count trailing full continuation ranges [0x80..0xBF] (keeping at least
+            // the leading byte separate so we emit at least one edge from `start`).
+            var tail: usize = 0;
+            while (tail + 1 < seq.len and tail < 3) : (tail += 1) {
+                const br = seq.ranges[seq.len - 1 - tail];
+                if (br.lo != 0x80 or br.hi != 0xBF) break;
+            }
+            // Lazily materialize the needed continuation suffix chain.
+            var s: usize = 1;
+            while (s <= tail) : (s += 1) {
+                if (cont_suffix[s] == null) {
+                    const st = try self.nfa.addState();
+                    const cc = common.CharClass{
+                        .ranges = &[_]common.CharRange{.{ .start = 0x80, .end = 0xBF }},
+                        .negated = false,
+                    };
+                    try self.nfa.getState(st).addTransition(try Transition.charClass(self.nfa.allocator, cc, cont_suffix[s - 1].?));
+                    cont_suffix[s] = st;
+                }
+            }
+
+            const prefix_len = seq.len - tail;
+            const target = cont_suffix[tail].?;
             var cur = start;
             var k: usize = 0;
-            while (k < seq.len) : (k += 1) {
-                const dst = if (k + 1 == seq.len) accept else try self.nfa.addState();
+            while (k < prefix_len) : (k += 1) {
+                const dst = if (k + 1 == prefix_len) target else try self.nfa.addState();
                 const br = seq.ranges[k];
                 const cc = common.CharClass{
                     .ranges = &[_]common.CharRange{.{ .start = br.lo, .end = br.hi }},
