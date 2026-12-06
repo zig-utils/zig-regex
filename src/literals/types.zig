@@ -34,8 +34,23 @@ pub inline fn fold(b: u8) u8 {
 pub inline fn eqlFolded(hay: []const u8, lit: []const u8, nocase: bool) bool {
     std.debug.assert(hay.len == lit.len);
     if (!nocase) return std.mem.eql(u8, hay, lit);
-    for (hay, lit) |a, b| {
-        if (fold(a) != b) return false;
+    var i: usize = 0;
+    if (hay.len >= 16) {
+        const V = @Vector(16, u8);
+        const vA: V = @splat('A');
+        const v26: V = @splat(26);
+        const v20: V = @splat(0x20);
+        const v0: V = @splat(0);
+        while (i + 16 <= hay.len) : (i += 16) {
+            const a: V = hay[i..][0..16].*;
+            const b: V = lit[i..][0..16].*;
+            const is_upper = (a -% vA) < v26;
+            const folded = a | @select(u8, is_upper, v20, v0);
+            if (@reduce(.Or, folded ^ b) != 0) return false;
+        }
+    }
+    while (i < hay.len) : (i += 1) {
+        if (fold(hay[i]) != lit[i]) return false;
     }
     return true;
 }
@@ -45,4 +60,15 @@ test "fold only touches ASCII letters" {
         const b: u8 = @intCast(i);
         try std.testing.expectEqual(std.ascii.toLower(b), fold(b));
     }
+    // Exercise SIMD (16B+) and scalar tail paths of eqlFolded.
+    const upper = "ABCDEFGHIJKLMNOPQRSTUVWX0123456789\x80\xff!@#";
+    const lower = "abcdefghijklmnopqrstuvwx0123456789\x80\xff!@#";
+    try std.testing.expect(eqlFolded(upper, lower, true));
+    try std.testing.expect(!eqlFolded(upper, lower, false));
+    var bad = lower.*;
+    bad[15] = 'z';
+    try std.testing.expect(!eqlFolded(upper, &bad, true));
+    var bad_tail = lower.*;
+    bad_tail[lower.len - 1] = '?';
+    try std.testing.expect(!eqlFolded(upper, &bad_tail, true));
 }

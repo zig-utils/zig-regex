@@ -388,6 +388,48 @@ pub const AhoCorasick = struct {
         return best;
     }
 
+    /// The leftmost-first match starting at or after `from`: the smallest start,
+    /// and among patterns starting there, the one listed earliest at build time
+    /// (matching ECMAScript alternation order and `Teddy.find`).
+    pub fn findLeftmostFirst(self: *const AhoCorasick, haystack: []const u8, from: usize) ?Match {
+        if (self.dense) return self.leftmostFirstImpl(true, haystack, from);
+        return self.leftmostFirstImpl(false, haystack, from);
+    }
+
+    fn leftmostFirstImpl(self: *const AhoCorasick, comptime dense: bool, hay: []const u8, from: usize) ?Match {
+        if (from >= hay.len) return null;
+        const threshold = self.matchThreshold(dense);
+        var s: u32 = 0;
+        var best: ?Match = null;
+        var best_pi: u32 = std.math.maxInt(u32);
+        var i = from;
+        while (i < hay.len) {
+            s = self.next(dense, s, hay[i]);
+            i += 1;
+            if (best) |m| {
+                // Every live partial match is a suffix no longer than the
+                // current depth, so none can start at or before `m.start`.
+                if (i - self.info[self.index(dense, s)].depth > m.start) return m;
+            }
+            if (s >= threshold) {
+                var st = self.index(dense, s);
+                while (st != no_state) {
+                    const inf = self.info[st];
+                    if (inf.out_len != 0) {
+                        const start = i - inf.depth;
+                        const pi = self.outputs[inf.out_start];
+                        if (best == null or start < best.?.start or (start == best.?.start and pi < best_pi)) {
+                            best = .{ .pattern = self.patterns[pi].id, .start = start, .end = i };
+                            best_pi = pi;
+                        }
+                    }
+                    st = inf.dict;
+                }
+            }
+        }
+        return best;
+    }
+
     /// Iterate non-overlapping leftmost-longest matches, each search resuming
     /// at the previous match's end.
     pub fn iterator(self: *const AhoCorasick, haystack: []const u8) Iterator {
@@ -793,6 +835,11 @@ fn checkBuilt(gpa: std.mem.Allocator, ac: *const AhoCorasick, pats: []const Patt
     var it = ac.iterator(hay);
     while (it.next()) |m| try got.append(gpa, m);
     try testing.expectEqualSlices(Match, want_ll, got.items);
+
+    // Differential check of findLeftmostFirst across every starting offset.
+    for (0..hay.len + 1) |from| {
+        try testing.expectEqual(naive.leftmostFirst(pats, hay, from, topts), ac.findLeftmostFirst(hay, from));
+    }
 }
 
 test "aho-corasick reports ids, positions and binary bytes" {
