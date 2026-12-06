@@ -39,6 +39,7 @@ pub const Plan = struct {
     allocator: std.mem.Allocator,
     segs: []Segment,
     num_groups: usize,
+    bytes_mode: bool,
     /// For group g (0-based): the segment index before which it starts, and the
     /// segment index after which it ends. Both always lie within the sequence,
     /// so a group always participates when the overall match succeeds.
@@ -61,42 +62,43 @@ pub const Plan = struct {
     pub const NonAscii = error.OnePassNonAscii;
 
     /// Match anchored at `start`, returning the (longest, and only) match or null.
-    /// Captures are allocated like `vm.matchAt` (caller frees `result.captures`).
-    /// Returns `error.OnePassNonAscii` if deciding the match would require
-    /// consuming a non-ASCII byte; see `NonAscii`.
+    /// Captures are allocated only after the match succeeds (zero allocations on
+    /// failed probes). Returns `error.OnePassNonAscii` if deciding the match would
+    /// require consuming a non-ASCII byte outside byte mode; see `NonAscii`.
     pub fn matchAt(self: *const Plan, allocator: std.mem.Allocator, input: []const u8, start: usize) !?vm.MatchResult {
-        var caps = try allocator.alloc(vm.Capture, self.num_groups);
-        errdefer allocator.free(caps);
-        for (caps) |*c| c.* = .{ .start = 0, .end = 0, .text = "", .matched = false };
+        var stack_bounds: [65]usize = undefined;
+        var heap_bounds: ?[]usize = null;
+        defer if (heap_bounds) |b| allocator.free(b);
+        const bounds: []usize = if (self.segs.len + 1 <= stack_bounds.len)
+            stack_bounds[0 .. self.segs.len + 1]
+        else blk: {
+            heap_bounds = try allocator.alloc(usize, self.segs.len + 1);
+            break :blk heap_bounds.?;
+        };
 
         var pos = start;
+        bounds[0] = pos;
         for (self.segs, 0..) |seg, i| {
-            // Group starts at this boundary.
-            for (0..self.num_groups) |g| {
-                if (self.group_start_before[g] == i) caps[g].start = pos;
-            }
-            // Greedy consume.
             const mx = seg.max orelse std.math.maxInt(usize);
             var cnt: usize = 0;
             while (pos < input.len and seg.table[input[pos]] and cnt < mx) : (pos += 1) {
-                // `caps` is released by this function's `errdefer`; freeing it
-                // here too would double-free (unlike the `return null` paths,
-                // which are not errors and so must free explicitly).
-                if (input[pos] >= 0x80) return NonAscii;
+                if (!self.bytes_mode and input[pos] >= 0x80) return NonAscii;
                 cnt += 1;
             }
-            if (cnt < seg.min) {
-                allocator.free(caps);
-                return null;
-            }
-            // Group ends after this segment.
-            for (0..self.num_groups) |g| {
-                if (self.group_end_after[g] == i) {
-                    caps[g].end = pos;
-                    caps[g].text = input[caps[g].start..pos];
-                    caps[g].matched = true;
-                }
-            }
+            if (cnt < seg.min) return null;
+            bounds[i + 1] = pos;
+        }
+
+        const caps = try allocator.alloc(vm.Capture, self.num_groups);
+        for (0..self.num_groups) |g| {
+            const gs = bounds[self.group_start_before[g]];
+            const ge = bounds[self.group_end_after[g] + 1];
+            caps[g] = .{
+                .start = gs,
+                .end = ge,
+                .text = input[gs..ge],
+                .matched = true,
+            };
         }
         return vm.MatchResult{ .start = start, .end = pos, .captures = caps };
     }
@@ -108,7 +110,7 @@ pub const Plan = struct {
             const mx = seg.max orelse std.math.maxInt(usize);
             var cnt: usize = 0;
             while (pos < input.len and seg.table[input[pos]] and cnt < mx) : (pos += 1) {
-                if (input[pos] >= 0x80) return NonAscii;
+                if (!self.bytes_mode and input[pos] >= 0x80) return NonAscii;
                 cnt += 1;
             }
             if (cnt < seg.min) return null;
@@ -300,6 +302,7 @@ pub fn build(allocator: std.mem.Allocator, root: *ast.Node, num_groups: usize, f
         .allocator = allocator,
         .segs = try b.segs.toOwnedSlice(allocator),
         .num_groups = num_groups,
+        .bytes_mode = flags.bytes,
         .group_start_before = try b.starts.toOwnedSlice(allocator),
         .group_end_after = try b.ends.toOwnedSlice(allocator),
     };

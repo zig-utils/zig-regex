@@ -24,43 +24,15 @@ pub const MatchResult = struct {
     }
 };
 
-/// Thread in the NFA simulation (represents a possible execution path)
+const unset_slot: usize = std.math.maxInt(usize);
+
+/// Thread in the NFA simulation (represents a possible execution path).
+/// Capture slots are packed in a single `2 * num_captures` slice:
+/// `caps[2 * i]` is group `i`'s start, `caps[2 * i + 1]` is its end (`unset_slot` if unset).
 const Thread = struct {
     state: compiler.StateId,
-    capture_starts: []?usize,
-    capture_ends: []?usize,
-
-    pub fn init(allocator: std.mem.Allocator, state: compiler.StateId, num_captures: usize) !Thread {
-        // No capture groups → no per-thread allocation at all. This is the
-        // common case (counting / boolean / capture-less patterns) and the hot
-        // path of matchAt, which clones a thread per surviving transition.
-        if (num_captures == 0) {
-            return .{ .state = state, .capture_starts = &.{}, .capture_ends = &.{} };
-        }
-        const starts = try allocator.alloc(?usize, num_captures);
-        const ends = try allocator.alloc(?usize, num_captures);
-
-        @memset(starts, null);
-        @memset(ends, null);
-
-        return .{
-            .state = state,
-            .capture_starts = starts,
-            .capture_ends = ends,
-        };
-    }
-
-    pub fn deinit(self: *Thread, allocator: std.mem.Allocator) void {
-        if (self.capture_starts.len != 0) allocator.free(self.capture_starts);
-        if (self.capture_ends.len != 0) allocator.free(self.capture_ends);
-    }
-
-    pub fn clone(self: *const Thread, allocator: std.mem.Allocator) !Thread {
-        const new_thread = try Thread.init(allocator, self.state, self.capture_starts.len);
-        @memcpy(new_thread.capture_starts, self.capture_starts);
-        @memcpy(new_thread.capture_ends, self.capture_ends);
-        return new_thread;
-    }
+    start_pos: usize = 0,
+    caps: []usize,
 };
 
 /// Virtual Machine for executing NFA
@@ -69,20 +41,19 @@ pub const VM = struct {
     allocator: std.mem.Allocator,
     num_captures: usize,
     flags: common.CompileFlags,
-    /// Scratch "visited" bitmap for epsilon-closure, allocated once and reused
-    /// across every `matchAt`. Sized to the NFA state count. Reuse matters
-    /// because `find`/`findAll` call `matchAt` once per input position.
-    visited: []bool = &.{},
+    /// Generation-stamped "visited" table for epsilon-closure: advancing
+    /// `visit_gen` resets it in O(1) without `@memset` on every byte.
+    visited: []u32 = &.{},
+    visit_gen: u32 = 0,
     /// Reused thread lists for the simulation. Kept on the VM so their backing
     /// capacity survives across the many `matchAt` calls a single `find` /
     /// `findAll` makes, instead of being reallocated each call.
     cur_threads: std.ArrayList(Thread) = .empty,
     nxt_threads: std.ArrayList(Thread) = .empty,
-    /// Free-list of reusable capture buffers (each `num_captures` long). Thread
-    /// cloning in the hot loop otherwise allocates and frees two of these per
-    /// surviving transition; pooling removes that malloc churn for capture
-    /// patterns.
-    cap_pool: std.ArrayList([]?usize) = .empty,
+    /// Scratch queue for epsilon-closure expansion in `matchAtLongest`.
+    work_threads: std.ArrayList(Thread) = .empty,
+    /// Free-list of reusable packed capture buffers (each `2 * num_captures` long).
+    cap_pool: std.ArrayList([]usize) = .empty,
     /// ECMAScript leftmost-first simulation (`matchAtLeftmostFirst`): the
     /// explicit depth-first stack for the priority-ordered closure, and the
     /// quantifier loops each path entered since the last consumed byte.
@@ -106,10 +77,13 @@ pub const VM = struct {
     pub fn deinit(self: *VM) void {
         if (self.visited.len != 0) self.allocator.free(self.visited);
         self.visited = &.{};
+        self.visit_gen = 0;
         self.clearThreadList(&self.cur_threads);
         self.clearThreadList(&self.nxt_threads);
+        self.clearThreadList(&self.work_threads);
         self.cur_threads.deinit(self.allocator);
         self.nxt_threads.deinit(self.allocator);
+        self.work_threads.deinit(self.allocator);
         for (self.cap_pool.items) |buf| self.allocator.free(buf);
         self.cap_pool.deinit(self.allocator);
         for (self.dfs_stack.items) |*frame| self.freeThread(&frame.thread);
@@ -117,43 +91,55 @@ pub const VM = struct {
         self.loop_chain.deinit(self.allocator);
     }
 
-    /// Take a capture buffer from the pool, or allocate one.
-    fn acquireCaps(self: *VM) ![]?usize {
+    fn nextVisitGen(self: *VM) !struct { buf: []u32, gen: u32 } {
+        const num_states = self.nfa.states.items.len;
+        if (self.visited.len < num_states) {
+            if (self.visited.len != 0) self.allocator.free(self.visited);
+            self.visited = try self.allocator.alloc(u32, num_states);
+            @memset(self.visited, 0);
+            self.visit_gen = 0;
+        }
+        self.visit_gen +%= 1;
+        if (self.visit_gen == 0) {
+            @memset(self.visited, 0);
+            self.visit_gen = 1;
+        }
+        return .{ .buf = self.visited[0..num_states], .gen = self.visit_gen };
+    }
+
+    /// Take a packed capture buffer from the pool, or allocate one.
+    fn acquireCaps(self: *VM) ![]usize {
         if (self.cap_pool.pop()) |buf| return buf;
-        return try self.allocator.alloc(?usize, self.num_captures);
+        return try self.allocator.alloc(usize, self.num_captures * 2);
     }
 
     /// Return a capture buffer to the pool (or free it if the pool can't grow).
-    fn releaseCaps(self: *VM, buf: []?usize) void {
+    fn releaseCaps(self: *VM, buf: []usize) void {
         self.cap_pool.append(self.allocator, buf) catch self.allocator.free(buf);
     }
 
-    /// Create a fresh thread (capture slots cleared), using pooled buffers.
-    fn newThread(self: *VM, state: compiler.StateId) !Thread {
-        if (self.num_captures == 0) return .{ .state = state, .capture_starts = &.{}, .capture_ends = &.{} };
-        const s = try self.acquireCaps();
-        errdefer self.releaseCaps(s);
-        const e = try self.acquireCaps();
-        @memset(s, null);
-        @memset(e, null);
-        return .{ .state = state, .capture_starts = s, .capture_ends = e };
+    /// Create a fresh thread (capture slots cleared), using a pooled buffer.
+    fn newThread(self: *VM, state: compiler.StateId, start_pos: usize) !Thread {
+        if (self.num_captures == 0) return .{ .state = state, .start_pos = start_pos, .caps = &.{} };
+        const buf = try self.acquireCaps();
+        @memset(buf, unset_slot);
+        return .{ .state = state, .start_pos = start_pos, .caps = buf };
     }
 
-    /// Clone a thread (copying capture slots), using pooled buffers.
+    /// Clone a thread (copying packed capture slots), using a pooled buffer.
     fn cloneThread(self: *VM, t: Thread) !Thread {
-        if (self.num_captures == 0) return .{ .state = t.state, .capture_starts = &.{}, .capture_ends = &.{} };
-        const s = try self.acquireCaps();
-        errdefer self.releaseCaps(s);
-        const e = try self.acquireCaps();
-        @memcpy(s, t.capture_starts);
-        @memcpy(e, t.capture_ends);
-        return .{ .state = t.state, .capture_starts = s, .capture_ends = e };
+        if (self.num_captures == 0) return .{ .state = t.state, .start_pos = t.start_pos, .caps = &.{} };
+        const buf = try self.acquireCaps();
+        @memcpy(buf, t.caps);
+        return .{ .state = t.state, .start_pos = t.start_pos, .caps = buf };
     }
 
-    /// Return a thread's capture buffers to the pool.
+    /// Return a thread's capture buffer to the pool.
     fn freeThread(self: *VM, t: *Thread) void {
-        if (t.capture_starts.len != 0) self.releaseCaps(t.capture_starts);
-        if (t.capture_ends.len != 0) self.releaseCaps(t.capture_ends);
+        if (t.caps.len != 0) {
+            self.releaseCaps(t.caps);
+            t.caps = &.{};
+        }
     }
 
     /// Free the per-thread state in a list and reset its length (keeping the
@@ -184,24 +170,59 @@ pub const VM = struct {
     }
 
     fn applyTransitionCaptures(self: *const VM, thread: *Thread, transition: compiler.Transition, pos: usize) void {
+        if (self.num_captures == 0) return;
         for (transition.clear_captures) |cap_idx| {
             if (cap_idx > 0 and cap_idx <= self.num_captures) {
-                thread.capture_starts[cap_idx - 1] = null;
-                thread.capture_ends[cap_idx - 1] = null;
+                const idx = (cap_idx - 1) * 2;
+                thread.caps[idx] = unset_slot;
+                thread.caps[idx + 1] = unset_slot;
             }
         }
 
         const state = self.nfa.getState(transition.to);
         if (state.capture_start) |cap_idx| {
             if (cap_idx > 0 and cap_idx <= self.num_captures) {
-                thread.capture_starts[cap_idx - 1] = pos;
+                thread.caps[(cap_idx - 1) * 2] = pos;
             }
         }
         if (state.capture_end) |cap_idx| {
             if (cap_idx > 0 and cap_idx <= self.num_captures) {
-                thread.capture_ends[cap_idx - 1] = pos;
+                thread.caps[(cap_idx - 1) * 2 + 1] = pos;
             }
         }
+    }
+
+    fn applyStateStartCaptures(self: *const VM, thread: *Thread, state_id: compiler.StateId, pos: usize) void {
+        if (self.num_captures == 0) return;
+        const state = self.nfa.getState(state_id);
+        if (state.capture_start) |cap_idx| {
+            if (cap_idx > 0 and cap_idx <= self.num_captures) {
+                thread.caps[(cap_idx - 1) * 2] = pos;
+            }
+        }
+        if (state.capture_end) |cap_idx| {
+            if (cap_idx > 0 and cap_idx <= self.num_captures) {
+                thread.caps[(cap_idx - 1) * 2 + 1] = pos;
+            }
+        }
+    }
+
+    fn buildMatchResult(self: *VM, input: []const u8, start_pos: usize, end_pos: usize, best: Thread) !MatchResult {
+        const captures = try self.allocator.alloc(Capture, self.num_captures);
+        for (0..self.num_captures) |k| {
+            captures[k] = .{ .start = 0, .end = 0, .text = "", .matched = false };
+            const cap_start = best.caps[k * 2];
+            const cap_end = best.caps[k * 2 + 1];
+            if (cap_start != unset_slot and cap_end != unset_slot) {
+                captures[k] = .{
+                    .start = cap_start,
+                    .end = cap_end,
+                    .text = input[cap_start..cap_end],
+                    .matched = true,
+                };
+            }
+        }
+        return MatchResult{ .start = start_pos, .end = end_pos, .captures = captures };
     }
 
     /// Check if the pattern matches at a specific position in the input
@@ -223,6 +244,10 @@ pub const VM = struct {
     /// dropped. Only higher-priority threads keep running, so a later accept
     /// always outranks the one it replaces.
     pub fn matchAtLeftmostFirst(self: *VM, input: []const u8, start_pos: usize) !?MatchResult {
+        return self.runLeftmostFirst(input, start_pos, true);
+    }
+
+    fn runLeftmostFirst(self: *VM, input: []const u8, start_pos: usize, anchored: bool) !?MatchResult {
         var current_threads = self.cur_threads;
         var next_threads = self.nxt_threads;
         defer {
@@ -235,33 +260,22 @@ pub const VM = struct {
             self.loop_chain.clearRetainingCapacity();
         }
 
-        const num_states = self.nfa.states.items.len;
-        if (self.visited.len < num_states) {
-            if (self.visited.len != 0) self.allocator.free(self.visited);
-            self.visited = try self.allocator.alloc(bool, num_states);
-        }
-        const visited = self.visited[0..num_states];
-
-        // The best match so far: its end and its capture slots.
         var best_end: ?usize = null;
-        var best: Thread = .{ .state = 0, .capture_starts = &.{}, .capture_ends = &.{} };
+        var best: Thread = .{ .state = 0, .start_pos = start_pos, .caps = &.{} };
         defer self.freeThread(&best);
 
-        var seed = try self.newThread(self.nfa.start_state);
-        const start_state = self.nfa.getState(self.nfa.start_state);
-        if (start_state.capture_start) |cap_idx| {
-            if (cap_idx > 0 and cap_idx <= self.num_captures) seed.capture_starts[cap_idx - 1] = start_pos;
-        }
-        if (start_state.capture_end) |cap_idx| {
-            if (cap_idx > 0 and cap_idx <= self.num_captures) seed.capture_ends[cap_idx - 1] = start_pos;
-        }
-        @memset(visited, false);
+        const init_v = try self.nextVisitGen();
         self.loop_chain.clearRetainingCapacity();
-        try self.addThreadInPriority(&current_threads, seed, start_pos, input, visited);
+        var seed = try self.newThread(self.nfa.start_state, start_pos);
+        self.applyStateStartCaptures(&seed, self.nfa.start_state, start_pos);
+        try self.addThreadInPriority(&current_threads, seed, start_pos, input, init_v.buf, init_v.gen);
 
         var pos = start_pos;
-        while (current_threads.items.len != 0) {
-            @memset(visited, false);
+        while (pos <= input.len) {
+            if (current_threads.items.len == 0) {
+                if (anchored or best_end != null or pos >= input.len) break;
+            }
+            const step_v = try self.nextVisitGen();
             self.loop_chain.clearRetainingCapacity();
             var i: usize = 0;
             while (i < current_threads.items.len) : (i += 1) {
@@ -272,7 +286,7 @@ pub const VM = struct {
                     // and drop them (they are freed with the list).
                     self.freeThread(&best);
                     best = thread.*;
-                    thread.* = .{ .state = thread.state, .capture_starts = &.{}, .capture_ends = &.{} };
+                    thread.caps = &.{};
                     best_end = pos;
                     break;
                 }
@@ -292,37 +306,29 @@ pub const VM = struct {
                     var moved = try self.cloneThread(thread.*);
                     moved.state = transition.to;
                     self.applyTransitionCaptures(&moved, transition, pos + 1);
-                    try self.addThreadInPriority(&next_threads, moved, pos + 1, input, visited);
+                    try self.addThreadInPriority(&next_threads, moved, pos + 1, input, step_v.buf, step_v.gen);
                 }
             }
             if (pos >= input.len) break;
+            // Unanchored single-pass: seed a fresh start at pos + 1 until a match is found.
+            if (!anchored and best_end == null) {
+                var fresh = try self.newThread(self.nfa.start_state, pos + 1);
+                self.applyStateStartCaptures(&fresh, self.nfa.start_state, pos + 1);
+                try self.addThreadInPriority(&next_threads, fresh, pos + 1, input, step_v.buf, step_v.gen);
+            }
             self.clearThreadList(&current_threads);
             const tmp = current_threads;
             current_threads = next_threads;
             next_threads = tmp;
             pos += 1;
+            if (best_end != null and current_threads.items.len == 0) break;
         }
 
         const end = best_end orelse return null;
-        var captures = try self.allocator.alloc(Capture, self.num_captures);
-        for (0..self.num_captures) |k| {
-            captures[k] = .{ .start = 0, .end = 0, .text = "", .matched = false };
-            if (best.capture_starts[k]) |cap_start| {
-                if (best.capture_ends[k]) |cap_end| {
-                    captures[k] = .{ .start = cap_start, .end = cap_end, .text = input[cap_start..cap_end], .matched = true };
-                }
-            }
-        }
-        return MatchResult{ .start = start_pos, .end = end, .captures = captures };
+        return try self.buildMatchResult(input, best.start_pos, end, best);
     }
 
-    /// Add `seed` and its epsilon closure at `pos` to `list`, depth-first in
-    /// transition (priority) order, keeping each state for the first path that
-    /// reaches it this step. A state that ends a quantifier iteration the path
-    /// entered since the last consumed byte means the iteration matched empty,
-    /// which RepeatMatcher fails for a non-mandatory iteration (22.2.2.3.1); that
-    /// path is dropped without claiming the state, so a later path still can.
-    fn addThreadInPriority(self: *VM, list: *std.ArrayList(Thread), seed: Thread, pos: usize, input: []const u8, visited: []bool) !void {
+    fn addThreadInPriority(self: *VM, list: *std.ArrayList(Thread), seed: Thread, pos: usize, input: []const u8, visited: []u32, gen: u32) !void {
         const base = self.dfs_stack.items.len;
         self.dfs_stack.append(self.allocator, .{ .thread = seed, .chain = no_link }) catch |err| {
             var owned = seed;
@@ -332,7 +338,7 @@ pub const VM = struct {
         while (self.dfs_stack.items.len > base) {
             var frame = self.dfs_stack.pop().?;
             const id = frame.thread.state;
-            if (visited[id]) {
+            if (visited[id] == gen) {
                 self.freeThread(&frame.thread);
                 continue;
             }
@@ -343,7 +349,7 @@ pub const VM = struct {
                     continue;
                 }
             }
-            visited[id] = true;
+            visited[id] = gen;
 
             // Successors, pushed last-first so the preferred edge pops first.
             var t = state.transitions.items.len;
@@ -356,7 +362,7 @@ pub const VM = struct {
                     .literal_assertion => transition.data.literal_assertion.matches(input, pos),
                     else => false,
                 };
-                if (!follow or visited[transition.to]) continue;
+                if (!follow or visited[transition.to] == gen) continue;
                 var next = self.cloneThread(frame.thread) catch |err| {
                     self.freeThread(&frame.thread);
                     return err;
@@ -422,75 +428,58 @@ pub const VM = struct {
 
     /// Leftmost-longest simulation used outside ECMAScript mode.
     fn matchAtLongest(self: *VM, input: []const u8, start_pos: usize) !?MatchResult {
-        // Borrow the VM's reusable thread lists (empty on entry) and hand them
-        // back — threads freed, capacity retained — when done. This keeps the
-        // backing buffers alive across the many matchAt calls per find/findAll.
+        return self.runLongest(input, start_pos, true);
+    }
+
+    fn runLongest(self: *VM, input: []const u8, start_pos: usize, anchored: bool) !?MatchResult {
         var current_threads = self.cur_threads;
         var next_threads = self.nxt_threads;
         defer {
             self.clearThreadList(&current_threads);
             self.clearThreadList(&next_threads);
+            self.clearThreadList(&self.work_threads);
             self.cur_threads = current_threads;
             self.nxt_threads = next_threads;
         }
 
-        // Visited bitmap for epsilon closure — reused across matchAt calls
-        // (grown once to the state count) rather than reallocated per position.
-        const num_states = self.nfa.states.items.len;
-        if (self.visited.len < num_states) {
-            if (self.visited.len != 0) self.allocator.free(self.visited);
-            self.visited = try self.allocator.alloc(bool, num_states);
-        }
-        const visited_buf = self.visited[0..num_states];
-
-        // Start with initial thread at start state
-        var initial_thread = try self.newThread(self.nfa.start_state);
-
-        // Check if initial state has capture markers
-        const initial_state = self.nfa.getState(self.nfa.start_state);
-        if (initial_state.capture_start) |cap_idx| {
-            if (cap_idx > 0 and cap_idx <= self.num_captures) {
-                initial_thread.capture_starts[cap_idx - 1] = start_pos;
-            }
-        }
-        if (initial_state.capture_end) |cap_idx| {
-            if (cap_idx > 0 and cap_idx <= self.num_captures) {
-                initial_thread.capture_ends[cap_idx - 1] = start_pos;
-            }
-        }
-
-        current_threads.append(self.allocator, initial_thread) catch |err| {
-            self.freeThread(&initial_thread);
-            return err;
-        };
-
-        // Process epsilon closures for initial state
-        try self.addEpsilonClosure(&current_threads, start_pos, input, visited_buf);
+        const init_v = try self.nextVisitGen();
+        var initial_thread = try self.newThread(self.nfa.start_state, start_pos);
+        self.applyStateStartCaptures(&initial_thread, self.nfa.start_state, start_pos);
+        try self.addClosureThread(&current_threads, initial_thread, start_pos, input, init_v.buf, init_v.gen);
 
         var pos = start_pos;
         var best_end: ?usize = null;
-        var best: Thread = undefined;
-        defer if (best_end != null) self.freeThread(&best);
+        var best: Thread = .{ .state = 0, .start_pos = start_pos, .caps = &.{} };
+        defer self.freeThread(&best);
 
         while (pos <= input.len) {
-            // Check if any thread is in an accepting state - save it but continue for greedy matching
+            if (current_threads.items.len == 0) {
+                if (anchored or best_end != null or pos >= input.len) break;
+            }
+            // Check accepting threads; in unanchored mode keep only threads whose
+            // start_pos <= best.start_pos (later starts can never beat an earlier start).
             for (current_threads.items) |*thread| {
                 const state = self.nfa.getState(thread.state);
                 if (state.is_accepting) {
-                    const cloned = try self.cloneThread(thread.*);
-                    if (best_end != null) self.freeThread(&best);
-                    best = cloned;
-                    best_end = pos;
-                    break; // Found at least one, continue to see if we can match more
+                    if (best_end == null or thread.start_pos < best.start_pos or
+                        (thread.start_pos == best.start_pos and pos >= best_end.?))
+                    {
+                        const cloned = try self.cloneThread(thread.*);
+                        self.freeThread(&best);
+                        best = cloned;
+                        best_end = pos;
+                    }
+                    break;
                 }
             }
 
             if (pos >= input.len) break;
 
             const c = input[pos];
+            const step_v = try self.nextVisitGen();
 
-            // Process all current threads
             for (current_threads.items) |*thread| {
+                if (best_end != null and thread.start_pos > best.start_pos) continue;
                 const state = self.nfa.getState(thread.state);
 
                 for (state.transitions.items) |transition| {
@@ -504,72 +493,46 @@ pub const VM = struct {
                             transition.data.char_class.matchesCI(c)
                         else
                             transition.data.char_class.matches(c),
-                        .anchor, .literal_assertion => false, // Assertions do not consume input
-                        .epsilon => false, // Already handled in epsilon closure
+                        .anchor, .literal_assertion => false,
+                        .epsilon => false,
                     };
 
                     if (matches) {
+                        if (step_v.buf[transition.to] == step_v.gen) continue;
                         var new_thread = try self.cloneThread(thread.*);
                         new_thread.state = transition.to;
                         self.applyTransitionCaptures(&new_thread, transition, pos + 1);
-
-                        next_threads.append(self.allocator, new_thread) catch |err| {
-                            self.freeThread(&new_thread);
-                            return err;
-                        };
+                        try self.addClosureThread(&next_threads, new_thread, pos + 1, input, step_v.buf, step_v.gen);
                     }
                 }
             }
 
-            // Process epsilon closures for next threads
-            try self.addEpsilonClosure(&next_threads, pos + 1, input, visited_buf);
+            if (!anchored and best_end == null) {
+                if (step_v.buf[self.nfa.start_state] != step_v.gen) {
+                    var fresh = try self.newThread(self.nfa.start_state, pos + 1);
+                    self.applyStateStartCaptures(&fresh, self.nfa.start_state, pos + 1);
+                    try self.addClosureThread(&next_threads, fresh, pos + 1, input, step_v.buf, step_v.gen);
+                }
+            }
 
-            // Swap thread lists
+            self.clearThreadList(&current_threads);
             const tmp = current_threads;
             current_threads = next_threads;
             next_threads = tmp;
 
-            // Clear next threads for next iteration
-            self.clearThreadList(&next_threads);
-
             pos += 1;
 
-            if (current_threads.items.len == 0) break;
+            if (best_end != null and current_threads.items.len == 0) break;
         }
 
-        // Return the last (longest) match we found
         const end_pos = best_end orelse return null;
-        const captures = try self.allocator.alloc(Capture, self.num_captures);
-        for (0..self.num_captures) |i| {
-            captures[i] = Capture{ .start = 0, .end = 0, .text = "", .matched = false };
-            if (best.capture_starts[i]) |cap_start| {
-                if (best.capture_ends[i]) |cap_end| {
-                    captures[i] = Capture{
-                        .start = cap_start,
-                        .end = cap_end,
-                        .text = input[cap_start..cap_end],
-                        .matched = true,
-                    };
-                }
-            }
-        }
-        return MatchResult{
-            .start = start_pos,
-            .end = end_pos,
-            .captures = captures,
-        };
+        return try self.buildMatchResult(input, best.start_pos, end_pos, best);
     }
 
-    /// Find the first match anywhere in the input
+    /// Find the first match anywhere in the input in a single O(n) pass.
     pub fn find(self: *VM, input: []const u8) !?MatchResult {
-        // Try matching at each position
-        var pos: usize = 0;
-        while (pos <= input.len) : (pos += 1) {
-            if (try self.matchAt(input, pos)) |result| {
-                return result;
-            }
-        }
-        return null;
+        if (self.flags.ecmascript) return self.runLeftmostFirst(input, 0, false);
+        return self.runLongest(input, 0, false);
     }
 
     /// Check if the pattern matches anywhere in the input
@@ -584,91 +547,69 @@ pub const VM = struct {
         return false;
     }
 
-    /// Add epsilon closure - follow all epsilon transitions
-    /// Uses a pre-allocated visited buffer (boolean array indexed by state ID)
-    /// to avoid HashMap allocation overhead on every call.
-    fn addEpsilonClosure(self: *VM, threads: *std.ArrayList(Thread), pos: usize, input: []const u8, visited: []bool) !void {
-        // Reset visited array
-        @memset(visited, false);
-
-        var i: usize = 0;
-        while (i < threads.items.len) : (i += 1) {
-            // IMPORTANT: Pass thread by value to avoid dangling pointer issues
-            // when ArrayList reallocates during followEpsilons
-            try self.followEpsilons(threads.items[i], threads, visited, pos, input);
-        }
-    }
-
-    fn followEpsilons(
+    /// Expand `seed` through epsilon, anchor, and literal-assertion edges,
+    /// deduplicating via O(1) generation stamps and keeping only accepting or
+    /// byte-consuming states in `out`.
+    fn addClosureThread(
         self: *VM,
-        thread: Thread,
-        threads: *std.ArrayList(Thread),
-        visited: []bool,
+        out: *std.ArrayList(Thread),
+        seed: Thread,
         pos: usize,
         input: []const u8,
+        visited: []u32,
+        gen: u32,
     ) !void {
-        if (visited[thread.state]) return;
-        visited[thread.state] = true;
+        if (visited[seed.state] == gen) {
+            var owned = seed;
+            self.freeThread(&owned);
+            return;
+        }
+        visited[seed.state] = gen;
+        self.clearThreadList(&self.work_threads);
+        self.work_threads.append(self.allocator, seed) catch |err| {
+            var owned = seed;
+            self.freeThread(&owned);
+            return err;
+        };
 
-        const state = self.nfa.getState(thread.state);
+        var i: usize = 0;
+        while (i < self.work_threads.items.len) : (i += 1) {
+            const thread = self.work_threads.items[i];
+            const state = self.nfa.getState(thread.state);
+            var consuming = false;
 
-        for (state.transitions.items) |transition| {
-            switch (transition.transition_type) {
-                .epsilon => {
-                    // Check if we've already visited this state
-                    if (visited[transition.to]) continue;
+            for (state.transitions.items) |transition| {
+                const follow = switch (transition.transition_type) {
+                    .epsilon => true,
+                    .literal_assertion => transition.data.literal_assertion.matches(input, pos),
+                    .anchor => self.anchorHolds(transition.data.anchor, input, pos),
+                    .char, .char_class, .any => blk: {
+                        consuming = true;
+                        break :blk false;
+                    },
+                };
+                if (!follow or visited[transition.to] == gen) continue;
+                visited[transition.to] = gen;
+                var next = try self.cloneThread(thread);
+                next.state = transition.to;
+                self.applyTransitionCaptures(&next, transition, pos);
+                self.work_threads.append(self.allocator, next) catch |err| {
+                    self.freeThread(&next);
+                    return err;
+                };
+            }
 
-                    var new_thread = try self.cloneThread(thread);
-                    new_thread.state = transition.to;
-                    self.applyTransitionCaptures(&new_thread, transition, pos);
-
-                    threads.append(self.allocator, new_thread) catch |err| {
-                        self.freeThread(&new_thread);
-                        return err;
-                    };
-                    // Don't recurse immediately - let addEpsilonClosure handle it iteratively
-                },
-                .literal_assertion => {
-                    if (!transition.data.literal_assertion.matches(input, pos) or visited[transition.to]) continue;
-                    var next = try self.cloneThread(thread);
-                    next.state = transition.to;
-                    self.applyTransitionCaptures(&next, transition, pos);
-                    threads.append(self.allocator, next) catch |err| {
-                        self.freeThread(&next);
-                        return err;
-                    };
-                },
-                .anchor => {
-                    const anchor_type = transition.data.anchor;
-                    // Check if anchor matches at current position
-                    const anchor_matches = switch (anchor_type) {
-                        .start_line => pos == 0 or (self.flags.multiline and common.lineTerminatorBefore(input, pos, self.flags)),
-                        .end_line => pos == input.len or (self.flags.multiline and common.lineTerminatorAt(input, pos, self.flags)),
-                        .start_text => pos == 0,
-                        .end_text => pos == input.len,
-                        .end_text_before_newline => pos == input.len or (pos + 1 == input.len and input[pos] == '\n'),
-                        .word_boundary => self.isWordBoundary(input, pos),
-                        .non_word_boundary => !self.isWordBoundary(input, pos),
-                    };
-
-                    if (anchor_matches) {
-                        // Check if we've already visited this state
-                        if (visited[transition.to]) continue;
-
-                        var new_thread = try self.cloneThread(thread);
-                        new_thread.state = transition.to;
-                        self.applyTransitionCaptures(&new_thread, transition, pos);
-
-                        threads.append(self.allocator, new_thread) catch |err| {
-                            self.freeThread(&new_thread);
-                            return err;
-                        };
-                        // Don't recurse immediately - let addEpsilonClosure handle it iteratively
-                    }
-                },
-                else => {},
+            if (state.is_accepting or consuming) {
+                const owned = self.work_threads.items[i];
+                self.work_threads.items[i].caps = &.{};
+                out.append(self.allocator, owned) catch |err| {
+                    var t = owned;
+                    self.freeThread(&t);
+                    return err;
+                };
             }
         }
+        self.clearThreadList(&self.work_threads);
     }
 
     fn isWordBoundary(self: *VM, input: []const u8, pos: usize) bool {
