@@ -53,6 +53,20 @@ pub const Factors = struct {
         self.* = undefined;
     }
 
+    /// Number of factors that `all()` will write into its buffer.
+    pub fn count(self: *const Factors) usize {
+        var n: usize = 0;
+        if (self.prefix != null) n += 1;
+        if (self.suffix) |s| {
+            if (self.prefix) |p| {
+                if (!std.mem.eql(u8, s.bytes, p.bytes) or s.case_folded != p.case_folded) n += 1;
+            } else {
+                n += 1;
+            }
+        }
+        return n + self.inner.len;
+    }
+
     /// Every factor, prefix and suffix first.
     pub fn all(self: *const Factors, buffer: []Factor) []Factor {
         var n: usize = 0;
@@ -385,7 +399,8 @@ fn collect(allocator: std.mem.Allocator, info: Info, options: Options) !?Factors
     defer allocator.free(candidates);
     std.mem.sort(Str, candidates, {}, struct {
         fn longer(_: void, a: Str, b: Str) bool {
-            return a.bytes.len > b.bytes.len;
+            if (a.bytes.len != b.bytes.len) return a.bytes.len > b.bytes.len;
+            return !a.folded and b.folded;
         }
     }.longer);
     outer: for (candidates) |candidate| {

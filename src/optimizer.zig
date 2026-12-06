@@ -166,7 +166,7 @@ pub const Optimizer = struct {
             var best = try std.ArrayList(u8).initCapacity(self.allocator, 0);
             errdefer best.deinit(self.allocator);
             try collectMandatory(self.allocator, root, &cur, &best);
-            flushMandatory(self.allocator, &cur, &best) catch {};
+            try flushMandatory(self.allocator, &cur, &best);
             if (best.items.len >= 1) {
                 info.required_literal = try best.toOwnedSlice(self.allocator);
             } else {
@@ -206,7 +206,7 @@ pub const Optimizer = struct {
         // byte (min_length >= 1) and the leading byte set is fully determined.
         if (info.min_length >= 1) {
             var set = std.mem.zeroes([256]bool);
-            if (collectFirstBytes(root, &set) == .ok_consumed) {
+            if (collectFirstBytes(root, flags, &set) == .ok_consumed) {
                 // Only worthwhile if it actually rules some bytes out.
                 var count: usize = 0;
                 for (set) |b| {
@@ -291,7 +291,7 @@ pub const Optimizer = struct {
             var run = std.ArrayList(u8).empty;
             defer run.deinit(allocator);
             try collectMandatory(allocator, b, &cur, &run);
-            flushMandatory(allocator, &cur, &run) catch {};
+            try flushMandatory(allocator, &cur, &run);
             if (run.items.len == 0) return null; // a branch has no mandatory literal
             if (common_lit == null) {
                 common_lit = try allocator.dupe(u8, run.items);
@@ -653,7 +653,7 @@ pub const Optimizer = struct {
 
     /// Collect, into `set`, the bytes that can appear as the first consumed byte
     /// of a match of `node`. ASCII/byte level only.
-    fn collectFirstBytes(node: *ast.Node, set: *[256]bool) FirstByteStatus {
+    fn collectFirstBytes(node: *ast.Node, flags: common.CompileFlags, set: *[256]bool) FirstByteStatus {
         switch (node.node_type) {
             .literal => {
                 set[node.data.literal] = true;
@@ -673,13 +673,13 @@ pub const Optimizer = struct {
                 // one frame (#23).
                 var current = node;
                 while (current.node_type == .concat) {
-                    switch (collectFirstBytes(current.data.concat.left, set)) {
+                    switch (collectFirstBytes(current.data.concat.left, flags, set)) {
                         .fail => return .fail,
                         .ok_consumed => return .ok_consumed,
                         .ok_nullable => current = current.data.concat.right,
                     }
                 }
-                return collectFirstBytes(current, set);
+                return collectFirstBytes(current, flags, set);
             },
             .alternation => {
                 // Walk the alternation spine iteratively so wide alternations
@@ -688,14 +688,14 @@ pub const Optimizer = struct {
                 var nullable = false;
                 while (cur.node_type == .alternation) {
                     const a = cur.data.alternation;
-                    switch (collectFirstBytes(a.left, set)) {
+                    switch (collectFirstBytes(a.left, flags, set)) {
                         .fail => return .fail,
                         .ok_nullable => nullable = true,
                         .ok_consumed => {},
                     }
                     cur = a.right;
                 }
-                switch (collectFirstBytes(cur, set)) {
+                switch (collectFirstBytes(cur, flags, set)) {
                     .fail => return .fail,
                     .ok_nullable => nullable = true,
                     .ok_consumed => {},
@@ -704,33 +704,38 @@ pub const Optimizer = struct {
             },
             .plus => {
                 // Requires >= 1 child match: inherits the child's status.
-                return collectFirstBytes(node.data.plus.child, set);
+                return collectFirstBytes(node.data.plus.child, flags, set);
             },
             .star, .optional => {
                 // May match empty; still record the child's first bytes. If the
                 // child's first bytes are indeterminate, the consuming case
                 // could begin with any byte, so the whole prefilter is unsound —
                 // abandon it rather than under-report.
-                if (collectFirstBytes(child_of(node), set) == .fail) return .fail;
+                if (collectFirstBytes(child_of(node), flags, set) == .fail) return .fail;
                 return .ok_nullable;
             },
             .repeat => {
                 const r = node.data.repeat;
-                const cs = collectFirstBytes(r.child, set);
+                const cs = collectFirstBytes(r.child, flags, set);
                 if (cs == .fail) return .fail;
                 // {0,..} is nullable; {1,..} inherits the child's status.
                 return if (r.bounds.min == 0) .ok_nullable else cs;
             },
             .group => {
                 if (node.data.group.mod != null) return .fail;
-                return collectFirstBytes(node.data.group.child, set);
+                return collectFirstBytes(node.data.group.child, flags, set);
             },
             // Anchors / empty don't consume — transparent, continue past them.
             .anchor, .empty => return .ok_nullable,
             // A lowerable `class_set` (`\s`, `\S`, `/v` brackets) consumes one
             // code point; mark the UTF-8 lead bytes it can start with.
+            // Under case-insensitive Unicode matching, non-ASCII fold partners
+            // (e.g. `k` <-> U+212A `K` lead 0xE2, `s` <-> U+017F `ſ` lead 0xC5,
+            // `µ` <-> `Μ` lead 0xCE) can introduce new lead bytes; reject unless
+            // the set is case-invariant.
             .class_set => {
                 if (!utf8_class.compilable(node.data.class_set)) return .fail;
+                if (flags.case_insensitive and !flags.bytes and !utf8_class.caseInvariant(node.data.class_set)) return .fail;
                 markClassSetLeadBytes(node.data.class_set, set);
                 return .ok_consumed;
             },
@@ -739,11 +744,13 @@ pub const Optimizer = struct {
         }
     }
 
-    /// First byte of `cp`'s UTF-8 encoding (always valid for scalar values).
+    /// First byte of `cp`'s UTF-8 / WTF-8 encoding (including lone surrogates
+    /// 0xD800..0xDFFF, which WTF-8 encodes as 3 bytes starting with 0xED).
     fn leadByte(cp: u21) u8 {
-        var buf: [4]u8 = undefined;
-        _ = unicode.encodeUtf8(cp, &buf) catch return 0;
-        return buf[0];
+        if (cp <= 0x7F) return @intCast(cp);
+        if (cp <= 0x7FF) return @intCast(0xC0 | (cp >> 6));
+        if (cp <= 0xFFFF) return @intCast(0xE0 | (cp >> 12));
+        return @intCast(0xF0 | (cp >> 18));
     }
 
     /// Mark, into `set`, every UTF-8 lead byte the code-point range [lo, hi] can
@@ -1115,4 +1122,38 @@ test "optimizer analysis ownership is exhaustive-allocation-failure safe" {
             defer info.deinit(allocator);
         }
     }.run, .{tree.root});
+}
+
+test "optimizer: leadByte encodes surrogates as 0xED and /i class_set drops non-invariant first_bytes" {
+    const allocator = std.testing.allocator;
+    const Parser = @import("parser.zig").Parser;
+
+    // Lone surrogate in a class_set must produce WTF-8 lead byte 0xED, not 0x00.
+    try std.testing.expectEqual(@as(u8, 0xED), Optimizer.leadByte(0xD800));
+    try std.testing.expectEqual(@as(u8, 0xED), Optimizer.leadByte(0xDF06));
+    try std.testing.expectEqual(@as(u8, 0xED), Optimizer.leadByte(0xDFFF));
+
+    var p1 = try Parser.init(allocator, "[\\uD800-\\uDFFF]");
+    p1.ecmascript = true;
+    var t1 = try p1.parse();
+    defer t1.deinit();
+    var opt = Optimizer.init(allocator);
+    var info1 = try opt.analyzeWithFlags(t1.root, .{ .ecmascript = true });
+    defer info1.deinit(allocator);
+    if (info1.first_bytes) |fb| {
+        try std.testing.expect(fb[0xED]);
+        try std.testing.expect(!fb[0x00]);
+    }
+
+    // Under /iu, a non-case-invariant class_set (e.g. [k]) must not emit a
+    // byte-only first_bytes set that would miss U+212A (lead byte 0xE2).
+    var p2 = try Parser.init(allocator, "[k]");
+    p2.ecmascript = true;
+    p2.unicode = true;
+    p2.case_insensitive = true;
+    var t2 = try p2.parse();
+    defer t2.deinit();
+    var info2 = try opt.analyzeWithFlags(t2.root, .{ .ecmascript = true, .unicode = true, .case_insensitive = true });
+    defer info2.deinit(allocator);
+    try std.testing.expectEqual(@as(?[256]bool, null), info2.first_bytes);
 }

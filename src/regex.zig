@@ -220,10 +220,23 @@ pub const Regex = struct {
         // the DFA prefilter skip non-candidate positions for `i` patterns too
         // (e.g. `(?i)pub\s+fn` was ~6x slower without it).
         if (flags.case_insensitive) {
-            if (opt_info.first_bytes) |t| opt_info.first_bytes = foldTableCI(t);
+            if (opt_info.first_bytes) |t| {
+                var folded = foldTableCI(t);
+                // Under Unicode /i, ASCII k/K folds with U+212A (lead 0xE2)
+                // and s/S folds with U+017F (lead 0xC5).
+                if (flags.unicode or flags.unicode_sets) {
+                    if (folded['k']) folded[0xE2] = true;
+                    if (folded['s']) folded[0xC5] = true;
+                }
+                opt_info.first_bytes = folded;
+            }
             if (opt_info.literal_prefix) |lp| {
                 allocator.free(lp);
                 opt_info.literal_prefix = null;
+            }
+            if (opt_info.required_literal) |rl| {
+                allocator.free(rl);
+                opt_info.required_literal = null;
             }
             opt_info.first_byte_single = null;
         }
@@ -1864,7 +1877,7 @@ pub const Regex = struct {
             .backtracking => {
                 if (try self.findBacktracking(input, 0)) |result| {
                     var mut_result = result;
-                    defer mut_result.deinit(self.allocator);
+                    defer mut_result.deinit(self.backtrack_engine.?.allocator);
                     return try self.buildBacktrackMatch(input, result);
                 }
                 return null;
@@ -1895,19 +1908,9 @@ pub const Regex = struct {
             if (found) |i| return Match{ .slice = input[i .. i + lit.len], .start = i, .end = i + lit.len };
             return null;
         }
-        if (self.engine_type == .thompson_nfa) if (self.opt_info.repeat_atom) |ra| if (self.repeatAtomFastPathOk()) {
+        if (self.engine_type == .thompson_nfa) if (self.opt_info.repeat_atom) |ra| if (!self.opt_info.anchored_end and self.repeatAtomFastPathOk()) {
             const table = repeatTable(ra, self.flags.case_insensitive);
             const max = ra.max orelse std.math.maxInt(usize);
-            if (self.opt_info.anchored_end) {
-                var p = from;
-                while (p < input.len and !table[input[p]]) p += 1;
-                if (p >= input.len) return null;
-                const run = repeatRunAt(input, table, p, max);
-                const end = p + run;
-                if (end == input.len and repeatBoundsOk(run, ra.min, max))
-                    return Match{ .slice = input[p..end], .start = p, .end = end };
-                return null;
-            }
             var p = from;
             while (p < input.len) {
                 while (p < input.len and !table[input[p]]) p += 1;
@@ -1919,21 +1922,8 @@ pub const Regex = struct {
             }
             return null;
         };
-        if (self.opt_info.unicode_repeat_atom) |ura| if (!self.flags.case_insensitive and self.repeatAtomFastPathOk()) {
+        if (self.opt_info.unicode_repeat_atom) |ura| if (!self.opt_info.anchored_end and !self.flags.case_insensitive and self.repeatAtomFastPathOk()) {
             const max = ura.max orelse std.math.maxInt(usize);
-            if (self.opt_info.anchored_end) {
-                var p = from;
-                while (p < input.len) {
-                    const run = unicodeRepeatRunAt(input, ura.property, p, max);
-                    if (run.count >= ura.min) {
-                        if (run.end == input.len)
-                            return Match{ .slice = input[p..run.end], .start = p, .end = run.end };
-                        return null;
-                    }
-                    p = if (run.end > p) run.end else nextCodepointStart(input, p);
-                }
-                return null;
-            }
             var p = from;
             while (p < input.len) {
                 const run = unicodeRepeatRunAt(input, ura.property, p, max);
@@ -2010,7 +2000,7 @@ pub const Regex = struct {
             .backtracking => {
                 if (try self.findBacktracking(input, start)) |result| {
                     var mut_result = result;
-                    defer mut_result.deinit(self.allocator);
+                    defer mut_result.deinit(self.backtrack_engine.?.allocator);
                     return try self.buildBacktrackMatch(input, result);
                 }
                 return null;
@@ -2874,7 +2864,7 @@ pub const Regex = struct {
                     if (self.pos <= self.input.len) {
                         if (try self.regex.findBacktracking(self.input, self.pos)) |result| {
                             var hit = result;
-                            defer hit.deinit(self.regex.allocator);
+                            defer hit.deinit(self.regex.backtrack_engine.?.allocator);
                             const match_result = try buildBacktrackMatchWithAllocator(allocator, self.input, result);
                             self.pos = if (result.end > result.start) result.end else self.regex.advanceEmpty(self.input, result.end);
                             return match_result;
@@ -3195,10 +3185,12 @@ fn fixedWidth(root: *ast.Node, flags: common.CompileFlags) ?usize {
             var node = root;
             while (node.node_type == .concat) {
                 const step = ast.spine(node);
-                total += fixedWidth(step.side, flags) orelse return null;
+                const w = fixedWidth(step.side, flags) orelse return null;
+                total = std.math.add(usize, total, w) catch return null;
                 node = step.next;
             }
-            return total + (fixedWidth(node, flags) orelse return null);
+            const last = fixedWidth(node, flags) orelse return null;
+            return std.math.add(usize, total, last) catch return null;
         },
         .alternation => {
             var width: ?usize = null;

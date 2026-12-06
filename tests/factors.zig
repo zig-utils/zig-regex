@@ -117,6 +117,15 @@ test "factors: repetition" {
     try testing.expectEqual(@as(?factors.Factors, null), try get("(?:abc){0,3}", .{}, 1));
 }
 
+test "factors: equal-length exact beats folded and count matches all().len" {
+    var f = (try get(".*(?i:abc).*abc.*", .{}, 3)).?;
+    defer f.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 1), f.inner.len);
+    try expectFactor(f.inner[0], "abc", false);
+    var buf: [8]factors.Factor = undefined;
+    try testing.expectEqual(f.count(), f.all(&buf).len);
+}
+
 test "factors: case folding" {
     {
         var f = (try get("HeLLo world", .{ .case_insensitive = true }, 3)).?;
