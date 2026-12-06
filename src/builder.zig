@@ -25,6 +25,7 @@ const RegexError = @import("errors.zig").RegexError;
 pub const Builder = struct {
     allocator: std.mem.Allocator,
     parts: std.ArrayList([]const u8),
+    last_is_multi_literal: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) Builder {
         return .{
@@ -40,136 +41,184 @@ pub const Builder = struct {
         self.parts.deinit(self.allocator);
     }
 
+    fn appendOwned(self: *Builder, slice: []const u8, multi_literal: bool) !void {
+        errdefer self.allocator.free(slice);
+        try self.parts.append(self.allocator, slice);
+        self.last_is_multi_literal = multi_literal;
+    }
+
+    fn appendDup(self: *Builder, text: []const u8) !void {
+        try self.appendOwned(try self.allocator.dupe(u8, text), false);
+    }
+
+    fn groupLastLiteralIfMulti(self: *Builder) !void {
+        if (!self.last_is_multi_literal or self.parts.items.len == 0) return;
+        const idx = self.parts.items.len - 1;
+        const prev = self.parts.items[idx];
+        const wrapped = try std.fmt.allocPrint(self.allocator, "(?:{s})", .{prev});
+        self.allocator.free(prev);
+        self.parts.items[idx] = wrapped;
+        self.last_is_multi_literal = false;
+    }
+
     /// Add a literal string to the pattern (escaped automatically)
     pub fn literal(self: *Builder, text: []const u8) !*Builder {
         const escaped = try escapeLiteral(self.allocator, text);
-        try self.parts.append(self.allocator, escaped);
+        try self.appendOwned(escaped, text.len > 1);
         return self;
     }
 
     /// Match any single character
     pub fn any(self: *Builder) !*Builder {
-        try self.parts.append(self.allocator, try self.allocator.dupe(u8, "."));
+        try self.appendDup(".");
         return self;
     }
 
     /// Match a single digit [0-9]
     pub fn digit(self: *Builder) !*Builder {
-        try self.parts.append(self.allocator, try self.allocator.dupe(u8, "\\d"));
+        try self.appendDup("\\d");
         return self;
     }
 
     /// Match a single word character [a-zA-Z0-9_]
     pub fn word(self: *Builder) !*Builder {
-        try self.parts.append(self.allocator, try self.allocator.dupe(u8, "\\w"));
+        try self.appendDup("\\w");
         return self;
     }
 
     /// Match a whitespace character
     pub fn whitespace(self: *Builder) !*Builder {
-        try self.parts.append(self.allocator, try self.allocator.dupe(u8, "\\s"));
+        try self.appendDup("\\s");
         return self;
     }
 
     /// Match start of line
     pub fn startOfLine(self: *Builder) !*Builder {
-        try self.parts.append(self.allocator, try self.allocator.dupe(u8, "^"));
+        try self.appendDup("^");
         return self;
     }
 
     /// Match end of line
     pub fn endOfLine(self: *Builder) !*Builder {
-        try self.parts.append(self.allocator, try self.allocator.dupe(u8, "$"));
+        try self.appendDup("$");
         return self;
     }
 
     /// Match word boundary
     pub fn wordBoundary(self: *Builder) !*Builder {
-        try self.parts.append(self.allocator, try self.allocator.dupe(u8, "\\b"));
+        try self.appendDup("\\b");
         return self;
     }
 
     /// Match one or more of the previous element (+)
     pub fn oneOrMore(self: *Builder) !*Builder {
-        try self.parts.append(self.allocator, try self.allocator.dupe(u8, "+"));
+        try self.groupLastLiteralIfMulti();
+        try self.appendDup("+");
         return self;
     }
 
     /// Match zero or more of the previous element (*)
     pub fn zeroOrMore(self: *Builder) !*Builder {
-        try self.parts.append(self.allocator, try self.allocator.dupe(u8, "*"));
+        try self.groupLastLiteralIfMulti();
+        try self.appendDup("*");
         return self;
     }
 
     /// Match zero or one of the previous element (?)
     pub fn optional(self: *Builder) !*Builder {
-        try self.parts.append(self.allocator, try self.allocator.dupe(u8, "?"));
+        try self.groupLastLiteralIfMulti();
+        try self.appendDup("?");
         return self;
     }
 
     /// Match exactly n repetitions
     pub fn repeatExact(self: *Builder, n: usize) !*Builder {
+        try self.groupLastLiteralIfMulti();
         const part = try std.fmt.allocPrint(self.allocator, "{{{d}}}", .{n});
-        try self.parts.append(self.allocator, part);
+        try self.appendOwned(part, false);
         return self;
     }
 
     /// Match at least n repetitions
     pub fn repeatAtLeast(self: *Builder, n: usize) !*Builder {
+        try self.groupLastLiteralIfMulti();
         const part = try std.fmt.allocPrint(self.allocator, "{{{d},}}", .{n});
-        try self.parts.append(self.allocator, part);
+        try self.appendOwned(part, false);
         return self;
     }
 
     /// Match between min and max repetitions
     pub fn repeatRange(self: *Builder, min: usize, max: usize) !*Builder {
+        try self.groupLastLiteralIfMulti();
         const part = try std.fmt.allocPrint(self.allocator, "{{{d},{d}}}", .{ min, max });
-        try self.parts.append(self.allocator, part);
+        try self.appendOwned(part, false);
         return self;
     }
 
     /// Start a capturing group
     pub fn startGroup(self: *Builder) !*Builder {
-        try self.parts.append(self.allocator, try self.allocator.dupe(u8, "("));
+        try self.appendDup("(");
         return self;
     }
 
     /// End a capturing group
     pub fn endGroup(self: *Builder) !*Builder {
-        try self.parts.append(self.allocator, try self.allocator.dupe(u8, ")"));
+        try self.appendDup(")");
         return self;
     }
 
     /// Start a non-capturing group
     pub fn startNonCapturingGroup(self: *Builder) !*Builder {
-        try self.parts.append(self.allocator, try self.allocator.dupe(u8, "(?:"));
+        try self.appendDup("(?:");
         return self;
     }
 
     /// Add an alternation (|)
     pub fn or_(self: *Builder) !*Builder {
-        try self.parts.append(self.allocator, try self.allocator.dupe(u8, "|"));
+        try self.appendDup("|");
         return self;
     }
 
     /// Add a character class
     pub fn charClass(self: *Builder, chars: []const u8) !*Builder {
         const part = try std.fmt.allocPrint(self.allocator, "[{s}]", .{chars});
-        try self.parts.append(self.allocator, part);
+        try self.appendOwned(part, false);
         return self;
     }
 
     /// Add a negated character class
     pub fn notCharClass(self: *Builder, chars: []const u8) !*Builder {
         const part = try std.fmt.allocPrint(self.allocator, "[^{s}]", .{chars});
-        try self.parts.append(self.allocator, part);
+        try self.appendOwned(part, false);
         return self;
+    }
+
+    fn formatClassBound(buf: *[4]u8, c: u8) []const u8 {
+        switch (c) {
+            '\\', ']', '-', '^' => {
+                buf[0] = '\\';
+                buf[1] = c;
+                return buf[0..2];
+            },
+            else => if (std.ascii.isPrint(c)) {
+                buf[0] = c;
+                return buf[0..1];
+            } else {
+                return std.fmt.bufPrint(buf, "\\x{x:0>2}", .{c}) catch unreachable;
+            },
+        }
     }
 
     /// Add a character range
     pub fn charRange(self: *Builder, start: u8, end: u8) !*Builder {
-        const part = try std.fmt.allocPrint(self.allocator, "[{c}-{c}]", .{ start, end });
-        try self.parts.append(self.allocator, part);
+        if (start > end) return RegexError.InvalidCharacterRange;
+        var s_buf: [4]u8 = undefined;
+        var e_buf: [4]u8 = undefined;
+        const part = try std.fmt.allocPrint(self.allocator, "[{s}-{s}]", .{
+            formatClassBound(&s_buf, start),
+            formatClassBound(&e_buf, end),
+        });
+        try self.appendOwned(part, false);
         return self;
     }
 
@@ -200,7 +249,7 @@ pub const Builder = struct {
 
 /// Escape special regex characters in a literal string
 fn escapeLiteral(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
-    const special_chars = ".^$*+?()[]{|\\";
+    const special_chars = ".^$*+?()[]{}|\\";
     var count: usize = 0;
 
     // Count how many characters need escaping
@@ -317,7 +366,9 @@ pub const Composer = struct {
 
     /// Add a pattern to the composition
     pub fn add(self: *Composer, pattern: []const u8) !*Composer {
-        try self.patterns.append(self.allocator, try self.allocator.dupe(u8, pattern));
+        const dup = try self.allocator.dupe(u8, pattern);
+        errdefer self.allocator.free(dup);
+        try self.patterns.append(self.allocator, dup);
         return self;
     }
 
@@ -348,23 +399,60 @@ pub const Composer = struct {
         return result;
     }
 
+    fn hasTopLevelPipe(p: []const u8) bool {
+        var depth: usize = 0;
+        var in_class = false;
+        var i: usize = 0;
+        while (i < p.len) : (i += 1) {
+            const c = p[i];
+            if (c == '\\') {
+                i += 1;
+                continue;
+            }
+            if (in_class) {
+                if (c == ']') in_class = false;
+                continue;
+            }
+            if (c == '[') {
+                in_class = true;
+            } else if (c == '(') {
+                depth += 1;
+            } else if (c == ')') {
+                if (depth > 0) depth -= 1;
+            } else if (c == '|' and depth == 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// Compose patterns with concatenation
     pub fn sequence(self: *const Composer) ![]const u8 {
         if (self.patterns.items.len == 0) {
             return error.EmptyPattern;
         }
 
+        const multi = self.patterns.items.len > 1;
         var total_len: usize = 0;
         for (self.patterns.items) |p| {
-            total_len += p.len;
+            total_len += p.len + if (multi and hasTopLevelPipe(p)) @as(usize, 4) else 0;
         }
 
         const result = try self.allocator.alloc(u8, total_len);
         var pos: usize = 0;
 
         for (self.patterns.items) |p| {
-            @memcpy(result[pos .. pos + p.len], p);
-            pos += p.len;
+            if (multi and hasTopLevelPipe(p)) {
+                @memcpy(result[pos .. pos + 3], "(?:");
+                pos += 3;
+                @memcpy(result[pos .. pos + p.len], p);
+                pos += p.len;
+                result[pos] = ')';
+                pos += 1;
+            } else {
+                @memcpy(result[pos .. pos + p.len], p);
+                pos += p.len;
+            }
         }
 
         return result;
@@ -435,4 +523,31 @@ test "composer alternatives" {
     defer allocator.free(pattern);
 
     try testing.expectEqualStrings("foo|bar|baz", pattern);
+}
+
+test "builder escapes braces, validates charRange, and groups quantified multi-char literal" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    const escaped = try escapeLiteral(allocator, "a{1,2}");
+    defer allocator.free(escaped);
+    try testing.expectEqualStrings("a\\{1,2\\}", escaped);
+
+    var b = Builder.init(allocator);
+    defer b.deinit();
+    _ = try b.literal("hello");
+    _ = try b.oneOrMore();
+    const pat = try b.build();
+    defer allocator.free(pat);
+    try testing.expectEqualStrings("(?:hello)+", pat);
+
+    try testing.expectError(RegexError.InvalidCharacterRange, b.charRange('z', 'a'));
+
+    var c = Composer.init(allocator);
+    defer c.deinit();
+    _ = try c.add("a|b");
+    _ = try c.add("c");
+    const seq = try c.sequence();
+    defer allocator.free(seq);
+    try testing.expectEqualStrings("(?:a|b)c", seq);
 }

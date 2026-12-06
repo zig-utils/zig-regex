@@ -31,6 +31,122 @@ pub const PrettyPrinter = struct {
         }
     }
 
+    fn writeClassByte(writer: anytype, c: u8) !void {
+        switch (c) {
+            '\\', ']', '-', '^' => try writer.print("\\{c}", .{c}),
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            '\t' => try writer.writeAll("\\t"),
+            else => if (std.ascii.isPrint(c)) {
+                try writer.writeByte(c);
+            } else {
+                try writer.print("\\x{x:0>2}", .{c});
+            },
+        }
+    }
+
+    fn writeDotEscaped(writer: anytype, text: []const u8) !void {
+        for (text) |c| switch (c) {
+            '"' => try writer.writeAll("\\\""),
+            '\\' => try writer.writeAll("\\\\"),
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            else => if (std.ascii.isPrint(c)) {
+                try writer.writeByte(c);
+            } else {
+                try writer.print("\\\\x{x:0>2}", .{c});
+            },
+        };
+    }
+
+    fn writeFlagDelta(writer: anytype, mod: ast.Node.FlagDelta) !void {
+        if (mod.i == true) try writer.writeByte('i');
+        if (mod.m == true) try writer.writeByte('m');
+        if (mod.s == true) try writer.writeByte('s');
+        if (mod.i == false or mod.m == false or mod.s == false) {
+            try writer.writeByte('-');
+            if (mod.i == false) try writer.writeByte('i');
+            if (mod.m == false) try writer.writeByte('m');
+            if (mod.s == false) try writer.writeByte('s');
+        }
+    }
+
+    fn writeUnicodeProp(writer: anytype, up: ast.Node.UnicodeProp) !void {
+        try writer.print("\\{c}{{", .{if (up.negated) @as(u8, 'P') else 'p'});
+        switch (up.spec) {
+            .gc => |p| try writer.writeAll(@tagName(p)),
+            .binary => |bp| try writer.writeAll(@tagName(bp)),
+            .script => |id| try writer.print("sc=#{d}", .{id}),
+            .script_extensions => |id| try writer.print("scx=#{d}", .{id}),
+        }
+        try writer.writeByte('}');
+    }
+
+    fn writeCpEscaped(writer: anytype, cp: u21) !void {
+        if (cp < 0x80) {
+            try writeClassByte(writer, @intCast(cp));
+        } else {
+            try writer.print("\\u{{{x}}}", .{cp});
+        }
+    }
+
+    fn writeClassSetCompact(writer: anytype, set: *const ast.Node.ClassSet) !void {
+        try writer.writeByte('[');
+        if (set.negated) try writer.writeByte('^');
+        const sep: []const u8 = switch (set.op) {
+            .union_ => "",
+            .intersection => "&&",
+            .difference => "--",
+        };
+        for (set.items, 0..) |it, idx| {
+            if (idx > 0 and sep.len > 0) try writer.writeAll(sep);
+            switch (it) {
+                .range => |r| {
+                    try writeCpEscaped(writer, r.lo);
+                    if (r.lo != r.hi) {
+                        try writer.writeByte('-');
+                        try writeCpEscaped(writer, r.hi);
+                    }
+                },
+                .property => |p| try writeUnicodeProp(writer, .{ .spec = p.spec, .negated = p.negated }),
+                .nested => |n| try writeClassSetCompact(writer, n),
+                .string => |s| {
+                    try writer.writeAll("\\q{");
+                    for (s) |cp| try writeCpEscaped(writer, cp);
+                    try writer.writeByte('}');
+                },
+            }
+        }
+        try writer.writeByte(']');
+    }
+
+    fn isCompactAtom(node: *const ast.Node) bool {
+        return switch (node.node_type) {
+            .literal, .any, .char_class, .group, .backref, .unicode_property, .class_set => true,
+            else => false,
+        };
+    }
+
+    fn printCompactQuantTarget(self: *PrettyPrinter, child: *ast.Node, writer: anytype) !void {
+        if (isCompactAtom(child)) {
+            try self.printCompact(child, writer);
+        } else {
+            try writer.writeAll("(?:");
+            try self.printCompact(child, writer);
+            try writer.writeByte(')');
+        }
+    }
+
+    fn printCompactInConcat(self: *PrettyPrinter, child: *ast.Node, writer: anytype) !void {
+        if (child.node_type == .alternation) {
+            try writer.writeAll("(?:");
+            try self.printCompact(child, writer);
+            try writer.writeByte(')');
+        } else {
+            try self.printCompact(child, writer);
+        }
+    }
+
     /// Print as a tree structure
     fn printTree(self: *PrettyPrinter, node: *ast.Node, writer: anytype, depth: usize) !void {
         const indent = self.indent_size * depth;
@@ -116,6 +232,12 @@ pub const PrettyPrinter = struct {
                     } else {
                         try writer.print("Group (#{d})\n", .{index});
                     }
+                } else if (group.atomic) {
+                    try writer.writeAll("Group (atomic)\n");
+                } else if (group.mod) |mod| {
+                    try writer.writeAll("Group (flags ");
+                    try writeFlagDelta(writer, mod);
+                    try writer.writeAll(")\n");
                 } else {
                     try writer.writeAll("Group (non-capturing)\n");
                 }
@@ -232,7 +354,17 @@ pub const PrettyPrinter = struct {
             .group => {
                 const group = node.data.group;
                 if (group.capture_index) |index| {
-                    try writer.print("(group {d} ", .{index});
+                    if (group.name) |name| {
+                        try writer.print("(group {d} \"{s}\" ", .{ index, name });
+                    } else {
+                        try writer.print("(group {d} ", .{index});
+                    }
+                } else if (group.atomic) {
+                    try writer.writeAll("(group atomic ");
+                } else if (group.mod) |mod| {
+                    try writer.writeAll("(group flags:");
+                    try writeFlagDelta(writer, mod);
+                    try writer.writeByte(' ');
                 } else {
                     try writer.writeAll("(group non-cap ");
                 }
@@ -252,7 +384,11 @@ pub const PrettyPrinter = struct {
                 try writer.writeAll(")");
             },
             .backref => {
-                try writer.print("(backref {d})", .{node.data.backref.index});
+                if (node.data.backref.name) |name| {
+                    try writer.print("(backref \"{s}\")", .{name});
+                } else {
+                    try writer.print("(backref {d})", .{node.data.backref.index});
+                }
             },
             .unicode_property => {
                 const up = node.data.unicode_property;
@@ -282,7 +418,11 @@ pub const PrettyPrinter = struct {
         try writer.print("  n{d} [label=\"", .{current_id});
 
         switch (node.node_type) {
-            .literal => try writer.print("Lit: '{c}'", .{node.data.literal}),
+            .literal => {
+                try writer.writeAll("Lit: '");
+                try writeDotEscaped(writer, &[_]u8{node.data.literal});
+                try writer.writeByte('\'');
+            },
             .any => try writer.writeAll("Any"),
             .empty => try writer.writeAll("ε"),
             .anchor => {
@@ -324,7 +464,18 @@ pub const PrettyPrinter = struct {
             .group => {
                 const group = node.data.group;
                 if (group.capture_index) |index| {
-                    try writer.print("Group\\n#{d}", .{index});
+                    if (group.name) |name| {
+                        try writer.print("Group\\n#{d} ", .{index});
+                        try writeDotEscaped(writer, name);
+                    } else {
+                        try writer.print("Group\\n#{d}", .{index});
+                    }
+                } else if (group.atomic) {
+                    try writer.writeAll("Group\\n(atomic)");
+                } else if (group.mod) |mod| {
+                    try writer.writeAll("Group\\n(?");
+                    try writeFlagDelta(writer, mod);
+                    try writer.writeAll(":)");
                 } else {
                     try writer.writeAll("Group\\n(non-cap)");
                 }
@@ -337,7 +488,15 @@ pub const PrettyPrinter = struct {
                 const sign = if (node.data.lookbehind.positive) "=" else "!";
                 try writer.print("Lookbehind\\n(?<{s})", .{sign});
             },
-            .backref => try writer.print("Backref\\n\\\\{d}", .{node.data.backref.index}),
+            .backref => {
+                if (node.data.backref.name) |name| {
+                    try writer.writeAll("Backref\\n\\\\k<");
+                    try writeDotEscaped(writer, name);
+                    try writer.writeByte('>');
+                } else {
+                    try writer.print("Backref\\n\\\\{d}", .{node.data.backref.index});
+                }
+            },
             .unicode_property => try writer.writeAll("UnicodeProp"),
             .class_set => try writer.writeAll("ClassSet"),
         }
@@ -371,15 +530,22 @@ pub const PrettyPrinter = struct {
     }
 
     /// Print in compact single-line format (reconstructs regex)
-    fn printCompact(self: *PrettyPrinter, node: *ast.Node, writer: anytype) !void {
+    fn printCompact(self: *PrettyPrinter, node: *ast.Node, writer: anytype) anyerror!void {
         switch (node.node_type) {
             .literal => {
                 const c = node.data.literal;
-                // Escape special chars
                 if (isSpecialChar(c)) {
                     try writer.print("\\{c}", .{c});
+                } else if (c == '\n') {
+                    try writer.writeAll("\\n");
+                } else if (c == '\r') {
+                    try writer.writeAll("\\r");
+                } else if (c == '\t') {
+                    try writer.writeAll("\\t");
+                } else if (std.ascii.isPrint(c)) {
+                    try writer.writeByte(c);
                 } else {
-                    try writer.print("{c}", .{c});
+                    try writer.print("\\x{x:0>2}", .{c});
                 }
             },
             .any => try writer.writeAll("."),
@@ -402,16 +568,18 @@ pub const PrettyPrinter = struct {
                 if (class.negated) try writer.writeAll("^");
                 for (class.ranges) |range| {
                     if (range.start == range.end) {
-                        try writer.print("{c}", .{range.start});
+                        try writeClassByte(writer, range.start);
                     } else {
-                        try writer.print("{c}-{c}", .{ range.start, range.end });
+                        try writeClassByte(writer, range.start);
+                        try writer.writeByte('-');
+                        try writeClassByte(writer, range.end);
                     }
                 }
                 try writer.writeAll("]");
             },
             .concat => {
-                try self.printCompact(node.data.concat.left, writer);
-                try self.printCompact(node.data.concat.right, writer);
+                try self.printCompactInConcat(node.data.concat.left, writer);
+                try self.printCompactInConcat(node.data.concat.right, writer);
             },
             .alternation => {
                 try self.printCompact(node.data.alternation.left, writer);
@@ -419,23 +587,23 @@ pub const PrettyPrinter = struct {
                 try self.printCompact(node.data.alternation.right, writer);
             },
             .star => {
-                try self.printCompact(node.data.star.child, writer);
+                try self.printCompactQuantTarget(node.data.star.child, writer);
                 try writer.writeAll("*");
                 if (!node.data.star.greedy) try writer.writeAll("?");
             },
             .plus => {
-                try self.printCompact(node.data.plus.child, writer);
+                try self.printCompactQuantTarget(node.data.plus.child, writer);
                 try writer.writeAll("+");
                 if (!node.data.plus.greedy) try writer.writeAll("?");
             },
             .optional => {
-                try self.printCompact(node.data.optional.child, writer);
+                try self.printCompactQuantTarget(node.data.optional.child, writer);
                 try writer.writeAll("?");
                 if (!node.data.optional.greedy) try writer.writeAll("?");
             },
             .repeat => {
                 const repeat = node.data.repeat;
-                try self.printCompact(repeat.child, writer);
+                try self.printCompactQuantTarget(repeat.child, writer);
                 if (repeat.bounds.max) |max| {
                     if (repeat.bounds.min == max) {
                         try writer.print("{{{d}}}", .{repeat.bounds.min});
@@ -450,7 +618,17 @@ pub const PrettyPrinter = struct {
             .group => {
                 const group = node.data.group;
                 if (group.capture_index) |_| {
-                    try writer.writeAll("(");
+                    if (group.name) |name| {
+                        try writer.print("(?<{s}>", .{name});
+                    } else {
+                        try writer.writeAll("(");
+                    }
+                } else if (group.atomic) {
+                    try writer.writeAll("(?>");
+                } else if (group.mod) |mod| {
+                    try writer.writeAll("(?");
+                    try writeFlagDelta(writer, mod);
+                    try writer.writeByte(':');
                 } else {
                     try writer.writeAll("(?:");
                 }
@@ -476,13 +654,14 @@ pub const PrettyPrinter = struct {
                 try writer.writeAll(")");
             },
             .backref => {
-                try writer.print("\\{d}", .{node.data.backref.index});
+                if (node.data.backref.name) |name| {
+                    try writer.print("\\k<{s}>", .{name});
+                } else {
+                    try writer.print("\\{d}", .{node.data.backref.index});
+                }
             },
-            .unicode_property => {
-                const up = node.data.unicode_property;
-                try writer.print("\\{c}{{...}}", .{if (up.negated) @as(u8, 'P') else 'p'});
-            },
-            .class_set => try writer.writeAll("[...]"),
+            .unicode_property => try writeUnicodeProp(writer, node.data.unicode_property),
+            .class_set => try writeClassSetCompact(writer, node.data.class_set),
         }
     }
 
@@ -623,4 +802,25 @@ test "AST stats" {
     try std.testing.expect(stats.node_count > 0);
     try std.testing.expect(stats.quantifier_count >= 2); // + and *
     try std.testing.expect(stats.alternation_count >= 1); // |
+}
+
+test "pretty print: compact preserves named/atomic/flag groups, named backrefs, and escaping" {
+    const allocator = std.testing.allocator;
+    const parser = @import("parser.zig");
+
+    var p = try parser.Parser.init(allocator, "(?<w>a+)(?>b)(?i:c)\\k<w>[\\]\\-]");
+    var tree = try p.parse();
+    defer tree.deinit();
+
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    var printer = PrettyPrinter.init(allocator);
+    try printer.print(tree.root, &aw.writer, .compact);
+
+    const compact = aw.written();
+    try std.testing.expect(std.mem.indexOf(u8, compact, "(?<w>a+)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, compact, "(?>b)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, compact, "(?i:c)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, compact, "\\k<w>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, compact, "[\\]\\-]") != null);
 }

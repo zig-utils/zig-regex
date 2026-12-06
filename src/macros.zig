@@ -28,49 +28,90 @@ pub const MacroRegistry = struct {
         self.macros.deinit();
     }
 
-    /// Define a macro pattern
+    /// Define a macro pattern (atomically replaces any existing definition)
     pub fn define(self: *MacroRegistry, name: []const u8, pattern: []const u8) !void {
-        const name_copy = try self.allocator.dupe(u8, name);
-        errdefer self.allocator.free(name_copy);
-
         const pattern_copy = try self.allocator.dupe(u8, pattern);
         errdefer self.allocator.free(pattern_copy);
 
-        // Check if macro already exists and free old values
-        if (self.macros.fetchRemove(name)) |kv| {
-            self.allocator.free(kv.key);
-            self.allocator.free(kv.value);
+        const gop = try self.macros.getOrPut(name);
+        if (gop.found_existing) {
+            self.allocator.free(gop.value_ptr.*);
+            gop.value_ptr.* = pattern_copy;
+        } else {
+            errdefer _ = self.macros.remove(name);
+            const name_copy = try self.allocator.dupe(u8, name);
+            gop.key_ptr.* = name_copy;
+            gop.value_ptr.* = pattern_copy;
         }
+    }
 
-        try self.macros.put(name_copy, pattern_copy);
+    fn hasTopLevelPipe(p: []const u8) bool {
+        var depth: usize = 0;
+        var in_class = false;
+        var i: usize = 0;
+        while (i < p.len) : (i += 1) {
+            const c = p[i];
+            if (c == '\\') {
+                i += 1;
+                continue;
+            }
+            if (in_class) {
+                if (c == ']') in_class = false;
+                continue;
+            }
+            if (c == '[') {
+                in_class = true;
+            } else if (c == '(') {
+                depth += 1;
+            } else if (c == ')') {
+                if (depth > 0) depth -= 1;
+            } else if (c == '|' and depth == 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// Expand macros in a pattern string
-    /// Macros are referenced as ${name}
+    /// Macros are referenced as ${name}; escaped `\${...}` is preserved literally.
     pub fn expand(self: *MacroRegistry, pattern: []const u8) ![]u8 {
         var result: std.ArrayList(u8) = .empty;
         defer result.deinit(self.allocator);
 
         var i: usize = 0;
         while (i < pattern.len) {
+            // Preserve backslash escape pairs (`\\`, `\$`, etc.) without
+            // mistaking `\${2}` for a macro reference.
+            if (pattern[i] == '\\' and i + 1 < pattern.len) {
+                try result.append(self.allocator, pattern[i]);
+                try result.append(self.allocator, pattern[i + 1]);
+                i += 2;
+                continue;
+            }
+
             // Check for macro reference
-            if (i + 2 < pattern.len and pattern[i] == '$' and pattern[i + 1] == '{') {
+            if (i + 1 < pattern.len and pattern[i] == '$' and pattern[i + 1] == '{') {
                 // Find closing brace
                 var j = i + 2;
                 while (j < pattern.len and pattern[j] != '}') : (j += 1) {}
+                if (j >= pattern.len) return error.UnclosedMacro;
 
-                if (j < pattern.len) {
-                    const macro_name = pattern[i + 2 .. j];
+                const macro_name = pattern[i + 2 .. j];
 
-                    // Look up macro
-                    if (self.macros.get(macro_name)) |macro_pattern| {
+                // Look up macro
+                if (self.macros.get(macro_name)) |macro_pattern| {
+                    if (hasTopLevelPipe(macro_pattern)) {
+                        try result.appendSlice(self.allocator, "(?:");
                         try result.appendSlice(self.allocator, macro_pattern);
-                        i = j + 1;
-                        continue;
+                        try result.append(self.allocator, ')');
                     } else {
-                        // Macro not found, return error
-                        return error.UndefinedMacro;
+                        try result.appendSlice(self.allocator, macro_pattern);
                     }
+                    i = j + 1;
+                    continue;
+                } else {
+                    // Macro not found, return error
+                    return error.UndefinedMacro;
                 }
             }
 
@@ -194,4 +235,25 @@ test "macros: redefine existing" {
     defer allocator.free(expanded);
 
     try std.testing.expectEqualStrings("new", expanded);
+}
+
+test "macros: escaped dollar, unclosed macro error, and alternation precedence" {
+    const allocator = std.testing.allocator;
+    var registry = MacroRegistry.init(allocator);
+    defer registry.deinit();
+
+    try registry.define("alt", "foo|bar");
+
+    // Escaped \${2} is preserved literally (not treated as an undefined macro).
+    const lit = try registry.expand("\\${2}");
+    defer allocator.free(lit);
+    try std.testing.expectEqualStrings("\\${2}", lit);
+
+    // Unclosed ${ is rejected explicitly.
+    try std.testing.expectError(error.UnclosedMacro, registry.expand("${alt"));
+
+    // Top-level alternation macro is wrapped in (?:...) to preserve precedence.
+    const grouped = try registry.expand("^${alt}$");
+    defer allocator.free(grouped);
+    try std.testing.expectEqualStrings("^(?:foo|bar)$", grouped);
 }
