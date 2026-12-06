@@ -247,9 +247,12 @@ pub const Teddy = struct {
                 while (it != 0) : (it &= it - 1) {
                     const b = @ctz(it);
                     for (c.t.patterns[c.t.bucket_start[b]..c.t.bucket_start[b + 1]]) |r| {
-                        if (r.index < best_index and c.t.verify(c.hay, pos, r)) {
+                        // Patterns in each bucket are sorted by ascending `r.index`.
+                        if (r.index >= best_index) break;
+                        if (c.t.verify(c.hay, pos, r)) {
                             best_index = r.index;
                             c.best = .{ .pattern = r.id, .start = pos, .end = pos + r.len };
+                            break;
                         }
                     }
                 }
@@ -322,6 +325,79 @@ pub const Teddy = struct {
         }
     }
 
+    inline fn shiftRight(comptime W: usize, comptime k: usize, prev: @Vector(W, u8), cur: @Vector(W, u8)) @Vector(W, u8) {
+        const mask = comptime blk: {
+            var m: [W]i32 = undefined;
+            for (0..k) |j| m[j] = ~@as(i32, @intCast(W - k + j));
+            for (k..W) |j| m[j] = @intCast(j - k);
+            break :blk m;
+        };
+        return @shuffle(u8, cur, prev, mask);
+    }
+
+    fn scanSimdWidth(
+        self: *const Teddy,
+        comptime W: usize,
+        comptime m: usize,
+        hay: []const u8,
+        p: *usize,
+        ctx: anytype,
+        comptime onCandidate: fn (@TypeOf(ctx), usize, u8) bool,
+    ) bool {
+        if (!simd.has_shuffle or hay.len < p.* + W) return true;
+        const V = @Vector(W, u8);
+        const low: V = @splat(0x0f);
+        const four: V = @splat(4);
+        var lo: [m]V16 = undefined;
+        var hi: [m]V16 = undefined;
+        inline for (0..m) |k| {
+            lo[k] = self.lo[k];
+            hi[k] = self.hi[k];
+        }
+        const start_p = p.*;
+        var prev0: V = @splat(0);
+        var prev1: V = @splat(0);
+        while (p.* + W <= hay.len) : (p.* += W) {
+            // Slim Teddy recurrence: load each chunk ONCE, compute nibbles ONCE,
+            // and align fingerprint offsets across chunk boundaries via shiftRight.
+            const c: V = hay[p.*..][0..W].*;
+            const lo_n = c & low;
+            const hi_n = c >> four;
+            const r0 = simd.lookup(W, lo[0], lo_n) & simd.lookup(W, hi[0], hi_n);
+            const acc: V = switch (m) {
+                1 => r0,
+                2 => blk: {
+                    const r1 = simd.lookup(W, lo[1], lo_n) & simd.lookup(W, hi[1], hi_n);
+                    const out = shiftRight(W, 1, prev0, r0) & r1;
+                    prev0 = r0;
+                    break :blk out;
+                },
+                3 => blk: {
+                    const r1 = simd.lookup(W, lo[1], lo_n) & simd.lookup(W, hi[1], hi_n);
+                    const r2 = simd.lookup(W, lo[2], lo_n) & simd.lookup(W, hi[2], hi_n);
+                    const out = shiftRight(W, 2, prev0, r0) & shiftRight(W, 1, prev1, r1) & r2;
+                    prev0 = r0;
+                    prev1 = r1;
+                    break :blk out;
+                },
+                else => unreachable,
+            };
+            if (@reduce(.Max, acc) != 0) {
+                const lanes: [W]u8 = acc;
+                var bits = simd.nonzeroMask(W, acc);
+                while (bits != 0) : (bits &= bits - 1) {
+                    const j = @ctz(bits);
+                    const cand_pos = p.* + j - (m - 1);
+                    if (!onCandidate(ctx, cand_pos, lanes[j])) return false;
+                }
+            }
+        }
+        // Rewind by `m - 1` so starts straddling the end of the last full vector
+        // are checked by the narrower SIMD / scalar tail.
+        if (m > 1 and p.* > start_p) p.* -= (m - 1);
+        return true;
+    }
+
     fn candidatesFp(
         self: *const Teddy,
         comptime m: usize,
@@ -330,35 +406,9 @@ pub const Teddy = struct {
         ctx: anytype,
         comptime onCandidate: fn (@TypeOf(ctx), usize, u8) bool,
     ) void {
-        const W = scan_width;
-        const V = @Vector(W, u8);
         var p = from;
-        if (simd.has_shuffle and hay.len >= W + m - 1) {
-            const last = hay.len - (W + m - 1);
-            const low: V = @splat(0x0f);
-            const four: V = @splat(4);
-            var lo: [m]V16 = undefined;
-            var hi: [m]V16 = undefined;
-            inline for (0..m) |k| {
-                lo[k] = self.lo[k];
-                hi[k] = self.hi[k];
-            }
-            while (p <= last) : (p += W) {
-                var acc: V = @splat(0xff);
-                inline for (0..m) |k| {
-                    const c: V = hay[p + k ..][0..W].*;
-                    acc &= simd.lookup(W, lo[k], c & low) & simd.lookup(W, hi[k], c >> four);
-                }
-                if (@reduce(.Max, acc) != 0) {
-                    const lanes: [W]u8 = acc;
-                    var bits = simd.nonzeroMask(W, acc);
-                    while (bits != 0) : (bits &= bits - 1) {
-                        const j = @ctz(bits);
-                        if (!onCandidate(ctx, p + j, lanes[j])) return;
-                    }
-                }
-            }
-        }
+        if (!self.scanSimdWidth(scan_width, m, hay, &p, ctx, onCandidate)) return;
+        if (!self.scanSimdWidth(16, m, hay, &p, ctx, onCandidate)) return;
         var lo_s: [m][16]u8 = undefined;
         var hi_s: [m][16]u8 = undefined;
         inline for (0..m) |k| {

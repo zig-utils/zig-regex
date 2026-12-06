@@ -225,13 +225,18 @@ pub const Prober = struct {
             while (pos <= last and out.len - n >= batch) : (pos += batch * s) {
                 const grams = loadGrams(s, hay[pos..][0..span]);
                 const ha: [batch]u32 = hash(grams, f.seed);
+                var hits: u16 = 0;
                 inline for (0..batch) |j| {
                     // Scalar: NEON has no 64-bit lane multiply, and the block
                     // address is needed in a general register anyway.
                     const blk: @Vector(8, u32) = f.blocks[blockIndex(ha[j], nb)];
                     const m = masks(ha[j]);
+                    if (@reduce(.Or, m & ~blk) == 0) hits |= @as(u16, 1) << j;
+                }
+                while (hits != 0) : (hits &= hits - 1) {
+                    const j: usize = @ctz(hits);
                     out[n] = pos + j * s;
-                    n += @intFromBool(@reduce(.Or, m & ~blk) == 0);
+                    n += 1;
                 }
             }
         }
@@ -254,9 +259,17 @@ fn loadLen(comptime s: usize) usize {
     return std.mem.alignForward(usize, (batch - 1) * s + q, 16);
 }
 
-/// The 16 grams at offsets `0, s, 2s, ...` of `bytes`, built from one vector
-/// load with a comptime shuffle.
+/// The 16 grams at offsets `0, s, 2s, ...` of `bytes`. Uses a comptime vector
+/// shuffle for small strides (`s <= 4`) and direct unaligned `u32` loads for
+/// wider strides (`s > 4`) to avoid huge 128–256B register-shuffle cascades.
 inline fn loadGrams(comptime s: usize, bytes: *const [loadLen(s)]u8) @Vector(batch, u32) {
+    if (s > 4) {
+        var arr: [batch]u32 = undefined;
+        inline for (0..batch) |k| {
+            arr[k] = std.mem.readInt(u32, bytes[k * s ..][0..4], .little);
+        }
+        return arr;
+    }
     const L: u32 = comptime loadLen(s);
     const v: @Vector(L, u8) = bytes.*;
     const mask = comptime blk: {

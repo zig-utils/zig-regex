@@ -427,8 +427,22 @@ pub const AhoCorasick = struct {
             const rec = self.sparse[cur];
             if (rec.row != no_state) return self.trans[rec.row + c];
             const cls = self.edge_class[rec.edge_start..][0..rec.edge_len];
-            for (cls, 0..) |e, k| {
-                if (e == c) return self.edge_target[rec.edge_start + k];
+            if (cls.len > 12) {
+                var lo: usize = 0;
+                var hi: usize = cls.len;
+                while (lo < hi) {
+                    const mid = lo + (hi - lo) / 2;
+                    const e = cls[mid];
+                    if (e == c) return self.edge_target[rec.edge_start + mid];
+                    if (e < c) lo = mid + 1 else hi = mid;
+                }
+            } else {
+                for (cls, 0..) |e, k| {
+                    if (e >= c) {
+                        if (e == c) return self.edge_target[rec.edge_start + k];
+                        break;
+                    }
+                }
             }
             cur = rec.fail;
         }
@@ -602,6 +616,9 @@ const Builder = struct {
         // states. A failure link points earlier in breadth-first order, so a
         // state's failure state always has a row when the state has one.
         var num_rows: u32 = 0;
+        var row_of: []u32 = &.{};
+        defer if (row_of.len != 0) gpa.free(row_of);
+        var num_edges: usize = 0;
         if (!dense) {
             // Row offsets are u32 and `no_state` stays out of range.
             const max_rows = (std.math.maxInt(u32) - 1) / num_classes;
@@ -610,10 +627,16 @@ const Builder = struct {
                 if (num_rows == budget or (u != 0 and depth.items[u] > options.shallow_depth)) break;
                 num_rows += 1;
             }
+            row_of = try gpa.alloc(u32, n);
+            @memset(row_of, no_state);
+            for (order[0..num_rows], 0..) |u, r| row_of[u] = @intCast(r);
+            // Only reserve sparse edge space for states that do not have a dense row.
+            for (0..n) |u| {
+                if (row_of[u] == no_state) num_edges += child_start[u + 1] - child_start[u];
+            }
         }
         const trans_len: usize = if (dense) @intCast(@as(u64, n) << stride_shift) else @as(usize, num_rows) * num_classes;
         const trans_off = layout.reserve(u32, trans_len);
-        const num_edges: usize = if (dense) 0 else edges.items.len;
         const sparse_off = if (dense) 0 else layout.reserve(SparseState, n);
         const edge_class_off = if (dense) 0 else layout.reserve(u8, num_edges);
         const edge_target_off = if (dense) 0 else layout.reserve(u32, num_edges);
@@ -689,13 +712,8 @@ const Builder = struct {
                 }
             }
         } else {
-            // Rows are numbered in breadth-first order, so row r belongs to
-            // `order[r]`; `row_of` maps the other way.
-            const row_of = try gpa.alloc(u32, n);
-            defer gpa.free(row_of);
-            @memset(row_of, no_state);
+            // Fill the shallow dense rows using `row_of` built above.
             for (order[0..num_rows], 0..) |u, r| {
-                row_of[u] = @intCast(r);
                 const row = trans[r * num_classes ..][0..num_classes];
                 if (u == 0) {
                     @memset(row, 0);
