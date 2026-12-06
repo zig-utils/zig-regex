@@ -40,13 +40,8 @@ pub const Lint = struct {
 
         pub fn format(
             self: Warning,
-            comptime fmt: []const u8,
-            options: std.fmt.FormatOptions,
-            writer: anytype,
-        ) !void {
-            _ = fmt;
-            _ = options;
-
+            writer: *std.Io.Writer,
+        ) std.Io.Writer.Error!void {
             const level_str = switch (self.level) {
                 .info => "ℹ️  Info",
                 .warning => "⚠️  Warning",
@@ -96,7 +91,9 @@ pub const Lint = struct {
         suggestion: ?[]const u8,
     ) !void {
         const owned_message = try self.allocator.dupe(u8, message);
+        errdefer self.allocator.free(owned_message);
         const owned_suggestion = if (suggestion) |s| try self.allocator.dupe(u8, s) else null;
+        errdefer if (owned_suggestion) |s| self.allocator.free(s);
 
         try self.warnings.append(self.allocator, .{
             .level = level,
@@ -109,15 +106,29 @@ pub const Lint = struct {
 
     /// Check for patterns that may cause catastrophic backtracking
     fn checkCatastrophicBacktracking(self: *Lint) !void {
-        // Look for nested quantifiers like (a+)+, (a*)*
+        var in_class = false;
         var i: usize = 0;
         while (i < self.pattern.len) : (i += 1) {
-            if (i + 3 < self.pattern.len) {
-                // Pattern like (.+)+ or (.*)*
-                if (self.pattern[i] == '(' and
+            const c = self.pattern[i];
+            if (c == '\\') {
+                i += 1;
+                continue;
+            }
+            if (c == '[' and !in_class) {
+                in_class = true;
+                continue;
+            }
+            if (c == ']' and in_class) {
+                in_class = false;
+                continue;
+            }
+            if (in_class) continue;
+
+            if (i + 4 < self.pattern.len) {
+                // Pattern like (.+)+, (a+)+, (.*)*
+                if (c == '(' and
                     (self.pattern[i + 2] == '+' or self.pattern[i + 2] == '*') and
                     self.pattern[i + 3] == ')' and
-                    i + 4 < self.pattern.len and
                     (self.pattern[i + 4] == '+' or self.pattern[i + 4] == '*'))
                 {
                     try self.addWarning(
@@ -130,8 +141,7 @@ pub const Lint = struct {
                 }
             }
 
-            // Check for alternations with overlapping patterns like (a|ab)
-            if (self.pattern[i] == '|') {
+            if (c == '|') {
                 try self.addWarning(
                     .info,
                     .ambiguous_pattern,
@@ -147,14 +157,38 @@ pub const Lint = struct {
     fn checkComplexity(self: *Lint) !void {
         var nesting_level: usize = 0;
         var max_nesting: usize = 0;
-        var group_count: usize = 0;
+        var capturing_group_count: usize = 0;
         var quantifier_count: usize = 0;
+        var in_class = false;
 
-        for (self.pattern, 0..) |c, i| {
+        var i: usize = 0;
+        while (i < self.pattern.len) : (i += 1) {
+            const c = self.pattern[i];
+            if (c == '\\') {
+                i += 1;
+                continue;
+            }
+            if (c == '[' and !in_class) {
+                in_class = true;
+                continue;
+            }
+            if (c == ']' and in_class) {
+                in_class = false;
+                continue;
+            }
+            if (in_class) continue;
+
             switch (c) {
                 '(' => {
                     nesting_level += 1;
-                    group_count += 1;
+                    // Only count capturing groups (not `(?:...)`, `(?=...)`, `(?!...)`, `(?<=...)`, `(?>...)`, etc.).
+                    if (i + 1 >= self.pattern.len or self.pattern[i + 1] != '?') {
+                        capturing_group_count += 1;
+                    } else if (i + 2 < self.pattern.len and (self.pattern[i + 2] == '<' and
+                        (i + 3 >= self.pattern.len or (self.pattern[i + 3] != '=' and self.pattern[i + 3] != '!'))))
+                    {
+                        capturing_group_count += 1; // named capture `(?<name>...)`
+                    }
                     if (nesting_level > max_nesting) {
                         max_nesting = nesting_level;
                     }
@@ -182,7 +216,7 @@ pub const Lint = struct {
             }
         }
 
-        if (group_count > 20) {
+        if (capturing_group_count > 20) {
             try self.addWarning(
                 .warning,
                 .complexity_warning,
@@ -205,9 +239,25 @@ pub const Lint = struct {
 
     /// Check for empty alternations like (|foo) or (foo||bar)
     fn checkEmptyAlternations(self: *Lint) !void {
-        for (self.pattern, 0..) |c, i| {
+        var in_class = false;
+        var i: usize = 0;
+        while (i < self.pattern.len) : (i += 1) {
+            const c = self.pattern[i];
+            if (c == '\\') {
+                i += 1;
+                continue;
+            }
+            if (c == '[' and !in_class) {
+                in_class = true;
+                continue;
+            }
+            if (c == ']' and in_class) {
+                in_class = false;
+                continue;
+            }
+            if (in_class) continue;
+
             if (c == '|') {
-                // Check if preceded or followed by another |, (, or )
                 const prev_empty = (i == 0 or self.pattern[i - 1] == '(' or self.pattern[i - 1] == '|');
                 const next_empty = (i + 1 >= self.pattern.len or self.pattern[i + 1] == ')' or self.pattern[i + 1] == '|');
 
@@ -224,16 +274,34 @@ pub const Lint = struct {
         }
     }
 
-    /// Check for redundant quantifiers like a+* or b**
+    /// Check for redundant quantifiers like a+* or b** (ignoring valid lazy `+?`/`*?`/`??`
+    /// and possessive `++`/`*+`/`?+` modifiers, escapes, and character classes).
     fn checkRedundantQuantifiers(self: *Lint) !void {
+        var in_class = false;
         var i: usize = 0;
-        while (i < self.pattern.len - 1) : (i += 1) {
+        while (i + 1 < self.pattern.len) : (i += 1) {
             const curr = self.pattern[i];
+            if (curr == '\\') {
+                i += 1;
+                continue;
+            }
+            if (curr == '[' and !in_class) {
+                in_class = true;
+                continue;
+            }
+            if (curr == ']' and in_class) {
+                in_class = false;
+                continue;
+            }
+            if (in_class) continue;
+            // Skip group introducer `(?...)`.
+            if (curr == '(' and self.pattern[i + 1] == '?') {
+                i += 1;
+                continue;
+            }
             const next = self.pattern[i + 1];
 
-            if ((curr == '+' or curr == '*' or curr == '?') and
-                (next == '+' or next == '*' or next == '?'))
-            {
+            if ((curr == '+' or curr == '*' or curr == '?') and next == '*') {
                 try self.addWarning(
                     .warning,
                     .redundant_quantifier,
@@ -247,7 +315,6 @@ pub const Lint = struct {
 
     /// Suggest optimization opportunities
     fn checkOptimizationOpportunities(self: *Lint) !void {
-        // Check for patterns that could use character classes
         if (std.mem.indexOf(u8, self.pattern, "(a|b|c|d|e|f)")) |pos| {
             try self.addWarning(
                 .info,
@@ -258,18 +325,16 @@ pub const Lint = struct {
             );
         }
 
-        // Check for .*word - suggest word boundary
         if (std.mem.indexOf(u8, self.pattern, ".*")) |pos| {
             try self.addWarning(
                 .info,
                 .optimization_opportunity,
                 pos,
-                "Pattern starts with .* which may be inefficient",
+                if (pos == 0) "Pattern starts with .* which may be inefficient" else "Pattern contains .* which may be inefficient",
                 "Consider using anchors or more specific patterns",
             );
         }
 
-        // Check for patterns without anchors that might benefit from them
         if (self.pattern.len > 0 and self.pattern[0] != '^') {
             const has_leading_literal = self.pattern.len > 1 and
                 std.ascii.isAlphanumeric(self.pattern[0]);
@@ -312,7 +377,7 @@ pub const Lint = struct {
         std.debug.print("Pattern: \"{s}\"\n\n", .{self.pattern});
 
         for (self.warnings.items) |warning| {
-            std.debug.print("{any}", .{warning});
+            std.debug.print("{f}", .{warning});
         }
 
         std.debug.print("\nTotal: {d} issue(s) found\n", .{self.warnings.items.len});
@@ -329,7 +394,7 @@ pub const Lint = struct {
         try writer.print("Pattern: \"{s}\"\n\n", .{self.pattern});
 
         for (self.warnings.items) |warning| {
-            try writer.print("{any}", .{warning});
+            try writer.print("{f}", .{warning});
         }
 
         try writer.print("\nTotal: {d} issue(s) found\n", .{self.warnings.items.len});
@@ -413,6 +478,58 @@ pub const ComplexityAnalyzer = struct {
 };
 
 test "lint catastrophic backtracking" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    var lint = Lint.init(allocator, "(a+)+");
+    defer lint.deinit();
+    try lint.analyze();
+    try testing.expect(lint.hasErrors());
+}
+
+test "lint empty pattern, lazy quantifiers, escapes, and non-capturing groups" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+
+    // Empty pattern must not underflow/panic.
+    {
+        var lint = Lint.init(allocator, "");
+        defer lint.deinit();
+        try lint.analyze();
+        try testing.expectEqual(@as(usize, 0), lint.getWarnings().len);
+    }
+
+    // Valid lazy quantifiers `a+?`, `b*?`, `c??` must not be flagged as redundant.
+    {
+        var lint = Lint.init(allocator, "^a+?b*?c??$");
+        defer lint.deinit();
+        try lint.analyze();
+        for (lint.getWarnings()) |w| {
+            try testing.expect(w.type != .redundant_quantifier);
+        }
+    }
+
+    // Escaped/character-class metacharacters must not trigger false positives.
+    {
+        var lint = Lint.init(allocator, "^[a|b]+\\+\\*$");
+        defer lint.deinit();
+        try lint.analyze();
+        try testing.expectEqual(@as(usize, 0), lint.getWarnings().len);
+    }
+
+    // Warning formatting works cleanly with Zig 0.17 `{f}`.
+    {
+        var lint = Lint.init(allocator, "(a+)+");
+        defer lint.deinit();
+        try lint.analyze();
+        var aw: std.Io.Writer.Allocating = .init(allocator);
+        defer aw.deinit();
+        try lint.formatWarnings(&aw.writer);
+        try testing.expect(std.mem.indexOf(u8, aw.written(), "catastrophic") != null);
+    }
+}
+
+test "lint original catastrophic backtracking" {
     const testing = std.testing;
     const allocator = testing.allocator;
 

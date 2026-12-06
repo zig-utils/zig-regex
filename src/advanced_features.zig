@@ -11,6 +11,11 @@ pub const AtomicGroupNode = struct {
         node.* = .{ .child = child };
         return node;
     }
+
+    pub fn deinit(self: *AtomicGroupNode, allocator: std.mem.Allocator) void {
+        self.child.destroy(allocator);
+        allocator.destroy(self);
+    }
 };
 
 /// Possessive Quantifiers: *+, ++, ?+, {n,m}+
@@ -58,6 +63,13 @@ pub const ConditionalNode = struct {
             .no_branch = no_branch,
         };
         return node;
+    }
+
+    pub fn deinit(self: *ConditionalNode, allocator: std.mem.Allocator) void {
+        if (self.condition == .assertion) self.condition.assertion.destroy(allocator);
+        self.yes_branch.destroy(allocator);
+        if (self.no_branch) |nb| nb.destroy(allocator);
+        allocator.destroy(self);
     }
 };
 

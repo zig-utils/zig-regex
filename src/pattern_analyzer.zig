@@ -202,22 +202,16 @@ pub const PatternAnalyzer = struct {
             if (self.outerIsBounded(node)) {
                 // Mild bump only — bounded by a small constant.
                 self.explosion_factor *= 2.0;
-            } else if (self.leadingLiteral(child)) {
-                // The repeated body begins with a fixed literal/char-class
-                // delimiter (e.g. `(-keyword)+`, `(ab+)*`): each iteration must
-                // start at that atom, so the partition is unambiguous and the
-                // match is linear — not the exponential `(a+)+` shape. Common in
-                // BCP-47 locale / URL grammars. Negligible bump — these are
-                // common and safe, and a large grammar stacks many of them, so
-                // the per-group factor must stay near 1 to avoid a false
-                // cumulative CRITICAL.
+            } else if (self.hasSafeLeadingDelimiter(child)) {
+                // The repeated body begins with a fixed delimiter that does not
+                // overlap an immediately following unbounded quantifier (e.g.
+                // `(?:/\w+)*`, `(\p{Lu}\p{Ll}*)*`), keeping partitions linear.
                 self.explosion_factor *= 1.5;
-            } else if (hasFixedEnd(child)) {
-                // Likewise, a required trailing delimiter (e.g.
-                // `((a+)?(b+)?c)*`) gives each iteration a fixed endpoint.
+            } else if (hasSafeFixedEnd(child)) {
+                // Likewise, a required trailing delimiter disjoint from any
+                // immediately preceding unbounded quantifier (e.g. `((a+)?(b+)?c)*`).
                 self.explosion_factor *= 1.5;
             } else if (self.isAtomicGroup(child)) {
-                // Atomic patterns like character classes are less dangerous
                 self.explosion_factor *= 1.5;
             } else {
                 // True nested quantifiers are critical
@@ -232,7 +226,7 @@ pub const PatternAnalyzer = struct {
         // genuinely-dangerous unbounded, non-delimited quantifier. Deeply but
         // safely nested grammars (delimited or bounded, e.g. BCP-47) must not be
         // penalised into a false CRITICAL.
-        if (inside_quantifier and self.containsUnboundedQuantifier(child) and !self.leadingLiteral(child)) {
+        if (inside_quantifier and self.containsUnboundedQuantifier(child) and !self.hasSafeLeadingDelimiter(child)) {
             self.explosion_factor *= 1000.0;
         }
 
@@ -315,11 +309,85 @@ pub const PatternAnalyzer = struct {
         };
     }
 
+    /// True when `node` starts with a fixed single-atom delimiter that does not
+    /// overlap an immediately following unbounded quantifier (so `(aa+)+` and
+    /// `(a.*)+` are flagged critical, while `(?:/\w+)*` and `(\p{Lu}\p{Ll}*)*` stay safe).
+    fn hasSafeLeadingDelimiter(self: *PatternAnalyzer, root: *ast.Node) bool {
+        var node = root;
+        while (node.node_type == .group) node = node.data.group.child;
+        if (node.node_type != .concat) return self.leadingLiteral(node);
+        const left = node.data.concat.left;
+        const right = node.data.concat.right;
+        if (!self.leadingLiteral(left)) return false;
+        // If `right` begins with an unbounded quantifier (e.g. `a+` in `aa+`,
+        // `.*` in `a.*`), require the leading delimiter to be disjoint from it.
+        if (leadingUnboundedAtom(right)) |q_atom| {
+            return leadingAtomDisjointFrom(left, q_atom);
+        }
+        return true;
+    }
+
+    fn hasSafeFixedEnd(root: *ast.Node) bool {
+        var node = root;
+        while (node.node_type == .group) node = node.data.group.child;
+        if (node.node_type != .concat) return hasFixedEnd(node);
+        const left = node.data.concat.left;
+        const right = node.data.concat.right;
+        if (!hasFixedEnd(right)) return false;
+        if (trailingUnboundedAtom(left)) |q_atom| {
+            return trailingAtomDisjointFrom(right, q_atom);
+        }
+        return true;
+    }
+
+    fn leadingUnboundedAtom(root: *ast.Node) ?*ast.Node {
+        var node = root;
+        while (true) switch (node.node_type) {
+            .group => node = node.data.group.child,
+            .concat => node = node.data.concat.left,
+            .star, .plus => return getQuantifierChild(node),
+            .repeat => return if (node.data.repeat.bounds.max == null) node.data.repeat.child else null,
+            else => return null,
+        };
+    }
+
+    fn trailingUnboundedAtom(root: *ast.Node) ?*ast.Node {
+        var node = root;
+        while (true) switch (node.node_type) {
+            .group => node = node.data.group.child,
+            .concat => node = node.data.concat.right,
+            .star, .plus => return getQuantifierChild(node),
+            .repeat => return if (node.data.repeat.bounds.max == null) node.data.repeat.child else null,
+            else => return null,
+        };
+    }
+
+    fn leadingAtomDisjointFrom(root: *ast.Node, target: *ast.Node) bool {
+        var node = root;
+        while (true) switch (node.node_type) {
+            .group => node = node.data.group.child,
+            .concat => node = node.data.concat.left,
+            .anchor => return true,
+            .literal, .char_class, .class_set, .unicode_property, .any => return atomsDisjoint(node, target),
+            .alternation => return leadingAtomDisjointFrom(node.data.alternation.left, target) and
+                leadingAtomDisjointFrom(node.data.alternation.right, target),
+            else => return false,
+        };
+    }
+
+    fn trailingAtomDisjointFrom(root: *ast.Node, target: *ast.Node) bool {
+        var node = root;
+        while (true) switch (node.node_type) {
+            .group => node = node.data.group.child,
+            .concat => node = node.data.concat.right,
+            .anchor => return true,
+            .literal, .char_class, .class_set, .unicode_property, .any => return atomsDisjoint(node, target),
+            else => return false,
+        };
+    }
+
     /// Whether `node`'s leftmost matchable atom is a fixed literal / char-class
-    /// / anchor — i.e. every match must begin there. When a repeated group's
-    /// body has such a leading anchor, its iterations are delimited and cannot
-    /// overlap, so even nested unbounded quantifiers inside match in linear time
-    /// (no catastrophic backtracking).
+    /// / anchor — i.e. every match must begin there.
     fn leadingLiteral(self: *PatternAnalyzer, node: *ast.Node) bool {
         return switch (node.node_type) {
             .literal, .char_class, .class_set, .unicode_property, .anchor => true,
@@ -415,15 +483,16 @@ pub const PatternAnalyzer = struct {
         return switch (node.node_type) {
             // Literals and char classes are safe
             .literal, .char_class, .any => true,
-            // Quantifiers are safe if:
-            // 1. Child is atomic (char_class or any) - allows (?:\d+)+
-            // 2. OR it's optional (?) - allows (?:https?://)?
-            .star, .plus, .optional, .repeat => {
-                const child = getQuantifierChild(node);
-                const is_optional = node.node_type == .optional;
-                const has_atomic_child = child.node_type == .char_class or child.node_type == .any;
-                return has_atomic_child or is_optional;
-            },
+            // Quantifiers inside a repeated group:
+            // - Bounded quantifiers (`?` or `{m,n}` with finite `max`) cannot drive
+            //   exponential backtracking.
+            // - Quantified character classes (`[a-z]+`, `[^\]"'><]+`) are explicitly
+            //   permitted by the XML-grammar and backtracking-capture regression tests.
+            // - Unbounded `.any` (`(.+)+`, `(.*)*`) and literal repeats (`(a+)+`)
+            //   remain critical.
+            .star, .plus => getQuantifierChild(node).node_type == .char_class,
+            .optional => true,
+            .repeat => node.data.repeat.bounds.max != null or getQuantifierChild(node).node_type == .char_class,
             // Concat is safe if it either:
             // 1. Has literal anchor with quantified char class (/\w+)
             // 2. Or all parts are safe to quantify (https?://)
@@ -459,14 +528,14 @@ pub const PatternAnalyzer = struct {
         const left_is_quantifier = isQuantifierNode(left);
         const right_is_quantifier = isQuantifierNode(right);
 
-        // At least one side must be a literal, and at least one must be quantified char class/any
+        // At least one side must be a literal disjoint from the quantified atom.
         if (left_is_literal and right_is_quantifier) {
             const child = getQuantifierChild(right);
-            return child.node_type == .char_class or child.node_type == .any;
+            return (child.node_type == .char_class or child.node_type == .any) and atomsDisjoint(left, child);
         }
         if (right_is_literal and left_is_quantifier) {
             const child = getQuantifierChild(left);
-            return child.node_type == .char_class or child.node_type == .any;
+            return (child.node_type == .char_class or child.node_type == .any) and atomsDisjoint(right, child);
         }
         return false;
     }
@@ -530,12 +599,37 @@ pub const PatternAnalyzer = struct {
     /// `class_set`, and `.` — `.` is treated as matching everything, so it
     /// overlaps any atom).
     fn atomsDisjoint(a: *ast.Node, b: *ast.Node) bool {
+        // Two positive distinct single-General_Category Unicode properties (e.g. \p{Lu} vs \p{Ll})
+        // are disjoint across all of Unicode.
+        if (a.node_type == .unicode_property and b.node_type == .unicode_property) {
+            const ua = a.data.unicode_property;
+            const ub = b.data.unicode_property;
+            if (!ua.negated and !ub.negated and ua.spec == .gc and ub.spec == .gc) {
+                if (isAtomicGc(ua.spec.gc) and isAtomicGc(ub.spec.gc) and ua.spec.gc != ub.spec.gc) {
+                    return true;
+                }
+            }
+        }
         var c: u16 = 0;
         while (c <= 255) : (c += 1) {
             const byte: u8 = @intCast(c);
             if (atomMatchesByte(a, byte) and atomMatchesByte(b, byte)) return false;
         }
         return true;
+    }
+
+    fn isAtomicGc(p: unicode.UnicodeProperty) bool {
+        return switch (p) {
+            .Lu, .Uppercase_Letter, .Ll, .Lowercase_Letter, .Lt, .Titlecase_Letter, .Lm, .Modifier_Letter, .Lo, .Other_Letter,
+            .Mn, .Nonspacing_Mark, .Mc, .Spacing_Mark, .Me, .Enclosing_Mark,
+            .Nd, .Decimal_Number, .Nl, .Letter_Number, .No, .Other_Number,
+            .Pc, .Connector_Punctuation, .Pd, .Dash_Punctuation, .Ps, .Open_Punctuation, .Pe, .Close_Punctuation,
+            .Pi, .Initial_Punctuation, .Pf, .Final_Punctuation, .Po, .Other_Punctuation,
+            .Sm, .Math_Symbol, .Sc, .Currency_Symbol, .Sk, .Modifier_Symbol, .So, .Other_Symbol,
+            .Zs, .Space_Separator, .Zl, .Line_Separator, .Zp, .Paragraph_Separator,
+            .Cc, .Control, .Cf, .Format, .Cs, .Surrogate, .Co, .Private_Use, .Cn, .Not_Assigned => true,
+            else => false,
+        };
     }
 
     /// Whether a single fixed atom node matches `byte`.
@@ -675,15 +769,20 @@ pub fn analyzeAndValidate(allocator: std.mem.Allocator, root: *ast.Node, max_ris
     const max_value = @backingInt(max_risk);
 
     if (risk_value > max_value) {
-        var has_critical = false;
-        for (result.issues) |issue| {
-            if (std.mem.startsWith(u8, issue, "CRITICAL:")) {
-                has_critical = true;
-                break;
+        // When `max_risk == .high`, only reject patterns with an explicit
+        // `CRITICAL:` issue so large safe grammars whose multiplicative factors
+        // accumulate are not falsely rejected. For stricter caller-requested
+        // thresholds (`max_risk < .high`), enforce `risk_level <= max_risk`.
+        if (max_risk == .high) {
+            var has_critical = false;
+            for (result.issues) |issue| {
+                if (std.mem.startsWith(u8, issue, "CRITICAL:")) {
+                    has_critical = true;
+                    break;
+                }
             }
+            if (!has_critical) return;
         }
-        if (!has_critical) return;
-        // Pattern is too dangerous - reject it
         return RegexError.PatternTooComplex;
     }
 }
@@ -932,5 +1031,28 @@ test "analyzer: disjoint literal separator choices match character-class prefixe
         var tree = try p.parse();
         defer tree.deinit();
         try std.testing.expectError(RegexError.PatternTooComplex, analyzeAndValidate(allocator, tree.root, .high));
+    }
+}
+
+test "analyzer: catches catastrophic ReDoS patterns (.+)+, (.*)*, (aa+)+, (a+a)+, (a.*)+ and enforces max_risk" {
+    const allocator = std.testing.allocator;
+    const parser = @import("parser.zig");
+
+    for ([_][]const u8{ "(.+)+", "(.*)*", "(aa+)+", "(a+a)+", "(a.*)+" }) |pattern| {
+        var p = try parser.Parser.init(allocator, pattern);
+        var tree = try p.parse();
+        defer tree.deinit();
+        var result = try analyzePattern(allocator, tree.root);
+        defer result.deinit(allocator);
+        try std.testing.expectEqual(RiskLevel.critical, result.risk_level);
+        try std.testing.expectError(RegexError.PatternTooComplex, analyzeAndValidate(allocator, tree.root, .high));
+    }
+
+    // Strict max_risk (.medium) rejects .high patterns like `(a|a)*`.
+    {
+        var p = try parser.Parser.init(allocator, "(a|a)*");
+        var tree = try p.parse();
+        defer tree.deinit();
+        try std.testing.expectError(RegexError.PatternTooComplex, analyzeAndValidate(allocator, tree.root, .medium));
     }
 }
