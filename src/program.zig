@@ -536,6 +536,9 @@ pub const Program = struct {
             .none => return pos,
             .anchor => |a| {
                 const fb = self.first_bytes.?;
+                if (a.len2 > 0 and a.len <= 2 and a.len2 <= 2) {
+                    return scanAnchorPair(a, fb, input, pos);
+                }
                 var q = pos + a.offset;
                 while (q < input.len) {
                     q = switch (a.len) {
@@ -640,17 +643,111 @@ inline fn anyOf(set: []const u8, b: u8) bool {
     return false;
 }
 
+/// In-SIMD two-offset anchor pair scan: verifies both `a.bytes` at `p + a.offset`
+/// and `a.bytes2` at `p + a.offset2` in parallel before touching scalar code.
+fn scanAnchorPair(a: anytype, fb: *const ByteSet, input: []const u8, pos: usize) usize {
+    const off1: usize = a.offset;
+    const off2: usize = a.offset2;
+    const max_off = @max(off1, off2);
+    if (pos + max_off >= input.len) return input.len;
+
+    const V = @Vector(16, u8);
+    const b1_0: V = @splat(a.bytes[0]);
+    const b1_1: V = @splat(if (a.len == 2) a.bytes[1] else a.bytes[0]);
+    const b1_ci = a.len == 2 and (a.bytes[0] ^ a.bytes[1]) == 0x20;
+    const b1_lo: V = @splat(a.bytes[0] | 0x20);
+
+    const b2_0: V = @splat(a.bytes2[0]);
+    const b2_1: V = @splat(if (a.len2 == 2) a.bytes2[1] else a.bytes2[0]);
+    const b2_ci = a.len2 == 2 and (a.bytes2[0] ^ a.bytes2[1]) == 0x20;
+    const b2_lo: V = @splat(a.bytes2[0] | 0x20);
+    const bit20: V = @splat(0x20);
+
+    var p = pos;
+    while (p + max_off + 16 <= input.len) : (p += 16) {
+        const c1: V = input[p + off1 ..][0..16].*;
+        const c2: V = input[p + off2 ..][0..16].*;
+        const m1 = if (a.len == 1) (c1 == b1_0) else if (b1_ci) ((c1 | bit20) == b1_lo) else ((c1 == b1_0) | (c1 == b1_1));
+        const m2 = if (a.len2 == 1) (c2 == b2_0) else if (b2_ci) ((c2 | bit20) == b2_lo) else ((c2 == b2_0) | (c2 == b2_1));
+        const hit = m1 & m2;
+        if (@reduce(.Or, hit)) {
+            var mask: u16 = @bitCast(hit);
+            while (mask != 0) : (mask &= mask - 1) {
+                const cand = p + @ctz(mask);
+                if (off1 == 0 or byteSetHas(fb, input[cand])) return cand;
+            }
+        }
+    }
+    while (p + max_off < input.len) : (p += 1) {
+        if (anyOf(a.bytes[0..a.len], input[p + off1]) and
+            anyOf(a.bytes2[0..a.len2], input[p + off2]) and
+            (off1 == 0 or byteSetHas(fb, input[p])))
+            return p;
+    }
+    return input.len;
+}
+
 /// The first index at or after `pos` whose byte is one of `needles`.
+/// Uses 4x-unrolled 16B SIMD with `@reduce(.Or, ...)` (single `umaxv` on NEON)
+/// so `@bitCast` only runs on actual hits, and collapses ASCII case-pairs into
+/// a single `(chunk | 0x20) == lower` compare.
 fn indexOfAny(comptime n: usize, hay: []const u8, pos: usize, needles: [n]u8) ?usize {
-    const L = comptime std.simd.suggestVectorLength(u8) orelse 16;
-    const V = @Vector(L, u8);
+    const V = @Vector(16, u8);
     var i = pos;
-    while (i + L <= hay.len) : (i += L) {
-        const chunk: V = hay[i..][0..L].*;
-        var hit = chunk == @as(V, @splat(needles[0]));
-        inline for (needles[1..]) |b| hit = hit | (chunk == @as(V, @splat(b)));
-        const mask: @Int(.unsigned, L) = @bitCast(hit);
-        if (mask != 0) return i + @ctz(mask);
+    if (n == 2 and (needles[0] ^ needles[1]) == 0x20) {
+        const bit20: V = @splat(0x20);
+        const lower: V = @splat(needles[0] | 0x20);
+        while (i + 64 <= hay.len) : (i += 64) {
+            const c0: V = hay[i..][0..16].*;
+            const c1: V = hay[i + 16 ..][0..16].*;
+            const c2: V = hay[i + 32 ..][0..16].*;
+            const c3: V = hay[i + 48 ..][0..16].*;
+            const h0 = (c0 | bit20) == lower;
+            const h1 = (c1 | bit20) == lower;
+            const h2 = (c2 | bit20) == lower;
+            const h3 = (c3 | bit20) == lower;
+            if (@reduce(.Or, h0 | h1 | h2 | h3)) {
+                if (@reduce(.Or, h0)) return i + @ctz(@as(u16, @bitCast(h0)));
+                if (@reduce(.Or, h1)) return i + 16 + @ctz(@as(u16, @bitCast(h1)));
+                if (@reduce(.Or, h2)) return i + 32 + @ctz(@as(u16, @bitCast(h2)));
+                return i + 48 + @ctz(@as(u16, @bitCast(h3)));
+            }
+        }
+        while (i + 16 <= hay.len) : (i += 16) {
+            const chunk: V = hay[i..][0..16].*;
+            const hit = (chunk | bit20) == lower;
+            if (@reduce(.Or, hit)) return i + @ctz(@as(u16, @bitCast(hit)));
+        }
+    } else {
+        while (i + 64 <= hay.len) : (i += 64) {
+            const c0: V = hay[i..][0..16].*;
+            const c1: V = hay[i + 16 ..][0..16].*;
+            const c2: V = hay[i + 32 ..][0..16].*;
+            const c3: V = hay[i + 48 ..][0..16].*;
+            var h0 = c0 == @as(V, @splat(needles[0]));
+            var h1 = c1 == @as(V, @splat(needles[0]));
+            var h2 = c2 == @as(V, @splat(needles[0]));
+            var h3 = c3 == @as(V, @splat(needles[0]));
+            inline for (needles[1..]) |b| {
+                const vb: V = @splat(b);
+                h0 = h0 | (c0 == vb);
+                h1 = h1 | (c1 == vb);
+                h2 = h2 | (c2 == vb);
+                h3 = h3 | (c3 == vb);
+            }
+            if (@reduce(.Or, h0 | h1 | h2 | h3)) {
+                if (@reduce(.Or, h0)) return i + @ctz(@as(u16, @bitCast(h0)));
+                if (@reduce(.Or, h1)) return i + 16 + @ctz(@as(u16, @bitCast(h1)));
+                if (@reduce(.Or, h2)) return i + 32 + @ctz(@as(u16, @bitCast(h2)));
+                return i + 48 + @ctz(@as(u16, @bitCast(h3)));
+            }
+        }
+        while (i + 16 <= hay.len) : (i += 16) {
+            const chunk: V = hay[i..][0..16].*;
+            var hit = chunk == @as(V, @splat(needles[0]));
+            inline for (needles[1..]) |b| hit = hit | (chunk == @as(V, @splat(b)));
+            if (@reduce(.Or, hit)) return i + @ctz(@as(u16, @bitCast(hit)));
+        }
     }
     while (i < hay.len) : (i += 1) {
         inline for (needles) |b| if (hay[i] == b) return i;
@@ -667,12 +764,26 @@ fn shuftiScan(lo: simd.V16, hi: simd.V16, hay: []const u8, pos: usize) usize {
     if (simd.has_shuffle) {
         const fifteen: simd.V16 = @splat(15);
         const four: @Vector(16, u3) = @splat(4);
+        while (i + 64 <= hay.len) : (i += 64) {
+            const c0: simd.V16 = hay[i..][0..16].*;
+            const c1: simd.V16 = hay[i + 16 ..][0..16].*;
+            const c2: simd.V16 = hay[i + 32 ..][0..16].*;
+            const c3: simd.V16 = hay[i + 48 ..][0..16].*;
+            const r0 = simd.lookup16(lo, c0 & fifteen) & simd.lookup16(hi, c0 >> four);
+            const r1 = simd.lookup16(lo, c1 & fifteen) & simd.lookup16(hi, c1 >> four);
+            const r2 = simd.lookup16(lo, c2 & fifteen) & simd.lookup16(hi, c2 >> four);
+            const r3 = simd.lookup16(lo, c3 & fifteen) & simd.lookup16(hi, c3 >> four);
+            if (@reduce(.Or, r0 | r1 | r2 | r3) != 0) {
+                if (@reduce(.Or, r0) != 0) return i + @ctz(simd.nonzeroMask(16, r0));
+                if (@reduce(.Or, r1) != 0) return i + 16 + @ctz(simd.nonzeroMask(16, r1));
+                if (@reduce(.Or, r2) != 0) return i + 32 + @ctz(simd.nonzeroMask(16, r2));
+                return i + 48 + @ctz(simd.nonzeroMask(16, r3));
+            }
+        }
         while (i + 16 <= hay.len) : (i += 16) {
             const chunk: simd.V16 = hay[i..][0..16].*;
-            const l = simd.lookup16(lo, chunk & fifteen);
-            const h = simd.lookup16(hi, chunk >> four);
-            const mask = simd.nonzeroMask(16, l & h);
-            if (mask != 0) return i + @ctz(mask);
+            const r = simd.lookup16(lo, chunk & fifteen) & simd.lookup16(hi, chunk >> four);
+            if (@reduce(.Or, r) != 0) return i + @ctz(simd.nonzeroMask(16, r));
         }
     }
     while (i < hay.len) : (i += 1) {
@@ -2027,9 +2138,26 @@ pub const Scratch = struct {
         while (i < list.len) {
             var j = i + 1;
             while (j < list.len and list[j] & group_bit == 0) j += 1;
-            list[i] &= ~group_bit;
-            std.sort.pdq(u32, list[i..j], {}, std.sort.asc(u32));
-            list[i] |= group_bit;
+            const len = j - i;
+            if (len > 1) {
+                list[i] &= ~group_bit;
+                if (len <= 16) {
+                    var k: usize = i + 1;
+                    while (k < j) : (k += 1) {
+                        const v = list[k];
+                        if (v < list[k - 1]) {
+                            var m = k;
+                            while (m > i and list[m - 1] > v) : (m -= 1) {
+                                list[m] = list[m - 1];
+                            }
+                            list[m] = v;
+                        }
+                    }
+                } else {
+                    std.sort.pdq(u32, list[i..j], {}, std.sort.asc(u32));
+                }
+                list[i] |= group_bit;
+            }
             i = j;
         }
     }
@@ -2062,7 +2190,10 @@ pub const Scratch = struct {
     fn forwardScan(self: *Scratch, program: *const Program, input: []const u8, from: usize, mode: u32, stop_at_accept: bool, live_from: *usize) DfaError!?usize {
         const classes = program.classes;
         var i = from;
-        if (program.hasPrefilter()) i = try self.skip(program, input, i);
+        if (program.hasPrefilter()) {
+            i = try self.skip(program, input, i);
+            if (i == input.len) return null;
+        }
         live_from.* = i;
         var state = try self.startState(program, mode, program.contextAt(input, i));
         // The budget caps how far this scan may read, so the loop itself pays
@@ -2091,6 +2222,7 @@ pub const Scratch = struct {
                     // No thread survives this byte: skip ahead.
                     self.steps += i + 1 - counted;
                     const next = try self.skip(program, input, i + 1);
+                    if (next == input.len) return last;
                     // The target is the start state for the context after
                     // this byte, which is also right after a skip when
                     // assertions see no context.
@@ -2140,7 +2272,29 @@ pub const Scratch = struct {
         var best: ?usize = null;
         var i = end;
         const trans = self.trans;
-        while (true) {
+        while (i > stop) {
+            const sym = classes[input[i - 1]];
+            var t = trans[@as(usize, state) + sym];
+            if (t >= trans_start) {
+                if (t == trans_uncomputed) {
+                    self.steps += counted - i;
+                    counted = i;
+                    t = try self.computeTransition(program, state, sym);
+                    trans[@as(usize, state) + sym] = t;
+                    stop = i - @min(i - from, self.allowance());
+                }
+                if (t & trans_accept != 0) best = i;
+                if (t & trans_dead != 0) {
+                    self.steps += counted - i;
+                    return best orelse end;
+                }
+                t &= trans_row;
+            }
+            state = t;
+            i -= 1;
+        }
+        // Check acceptance at `stop` (which equals `from` unless budget hit).
+        if (i == from) {
             const sym: u32 = if (i == 0) program.class_count else classes[input[i - 1]];
             var t = trans[@as(usize, state) + sym];
             if (t == trans_uncomputed) {
@@ -2148,21 +2302,13 @@ pub const Scratch = struct {
                 counted = i;
                 t = try self.computeTransition(program, state, sym);
                 trans[@as(usize, state) + sym] = t;
-                stop = i - @min(i - from, self.allowance());
             }
             if (t & trans_accept != 0) best = i;
-            if (i == from or t & trans_dead != 0) break;
-            if (i == stop) {
-                self.steps += counted - i;
-                return error.BudgetExceeded;
-            }
-            state = t & trans_row;
-            i -= 1;
+            self.steps += counted - i;
+            return best orelse end;
         }
         self.steps += counted - i;
-        // A consistent program always accepts here; a forged one must not
-        // break the span's order.
-        return best orelse end;
+        return error.BudgetExceeded;
     }
 
     /// The leftmost match at or after `from`: its end from the ordered
@@ -2259,6 +2405,10 @@ pub const Scratch = struct {
         var best: ?Span = null;
         var pos = from;
         while (true) {
+            if (best == null and current.len == 0 and program.hasPrefilter()) {
+                pos = try self.skip(program, input, pos);
+                if (pos == input.len) break;
+            }
             if (best == null) try self.addThread(program, current, program.start, pos, input, pos);
             // The first accepting thread has the smallest start among them.
             var k: u32 = 0;
@@ -2309,6 +2459,10 @@ pub const Scratch = struct {
         var best: ?Span = null;
         var pos = from;
         while (true) {
+            if (best == null and current.len == 0 and program.hasPrefilter()) {
+                pos = try self.skip(program, input, pos);
+                if (pos == input.len) break;
+            }
             if (best == null) try self.addThreadOrdered(program, current, program.start, pos, input, pos);
             var k: u32 = 0;
             while (k < current.len) : (k += 1) {

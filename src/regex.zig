@@ -12,6 +12,8 @@ const dfa = @import("dfa.zig");
 const onepass = @import("onepass.zig");
 const unicode_mod = @import("unicode.zig");
 const factors = @import("factors.zig");
+const teddy_mod = @import("literals/teddy.zig");
+const literal_types = @import("literals/types.zig");
 
 const MAX_NFA_REPEAT_EXPANSION: usize = 10_000;
 
@@ -113,6 +115,9 @@ pub const Regex = struct {
     /// Search DFAs `isMatch` keeps warm between calls (see `SearchDfaPool`).
     /// Null for a pattern `isMatch` never runs on the lazy DFA.
     search_dfa_pool: ?*SearchDfaPool = null,
+
+    /// SIMD multi-literal Teddy searcher for 2..64 literal alternations.
+    teddy: ?teddy_mod.Teddy.Owned = null,
 
     /// A few unanchored search DFAs that `isMatch` returns after a call and
     /// takes again on the next, so the states it built stay built. Without it
@@ -331,6 +336,25 @@ pub const Regex = struct {
 
             const capture_count = tree.capture_count;
             const owned_named_capture_list = try named_capture_list.toOwnedSlice(allocator);
+            errdefer allocator.free(owned_named_capture_list);
+
+            const teddy_owned: ?teddy_mod.Teddy.Owned = blk: {
+                if (scoped_modes) break :blk null;
+                if (flags.case_insensitive and (flags.unicode or flags.unicode_sets)) break :blk null;
+                const set = opt_info.literal_set orelse break :blk null;
+                if (set.len < 2 or set.len > teddy_mod.max_patterns) break :blk null;
+                var pats: [teddy_mod.max_patterns]literal_types.Pattern = undefined;
+                for (set, 0..) |lit, idx| {
+                    if (lit.len == 0) break :blk null;
+                    pats[idx] = .{ .id = @intCast(idx), .bytes = lit };
+                }
+                break :blk teddy_mod.Teddy.build(allocator, pats[0..set.len], .{
+                    .ascii_case_insensitive = flags.case_insensitive,
+                }) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => null,
+                };
+            };
             tree.deinit();
 
             return Regex{
@@ -349,6 +373,7 @@ pub const Regex = struct {
                 .onepass = onepass_plan,
                 .bounded_literal = bounded_literal,
                 .search_dfa_pool = search_dfa_pool,
+                .teddy = teddy_owned,
             };
         }
     }
@@ -372,6 +397,7 @@ pub const Regex = struct {
         if (self.onepass) |p| p.deinit();
         if (self.bounded_literal) |bl| self.allocator.free(bl.literal);
         if (self.search_dfa_pool) |pool| pool.destroy(self.allocator);
+        if (self.teddy) |*t| t.deinit(self.allocator);
 
         deinitNamedCaptureMap(self.allocator, &self.named_captures);
         for (self.named_capture_list) |entry| self.allocator.free(entry.name);
@@ -615,14 +641,39 @@ pub const Regex = struct {
     fn indexOfCasePos(haystack: []const u8, from: usize, lo: u8, hi: u8) ?usize {
         if (lo == hi) return std.mem.indexOfScalarPos(u8, haystack, from, lo);
         var i = from;
-        const V = @Vector(32, u8);
-        const vlo: V = @splat(lo);
-        const vhi: V = @splat(hi);
-        while (i + 32 <= haystack.len) : (i += 32) {
-            const chunk: V = haystack[i..][0..32].*;
-            const m = (chunk == vlo) | (chunk == vhi);
-            const bits: u32 = @bitCast(m);
-            if (bits != 0) return i + @ctz(bits);
+        const V = @Vector(16, u8);
+        if ((lo ^ hi) == 0x20) {
+            const bit20: V = @splat(0x20);
+            const lower: V = @splat(lo | 0x20);
+            while (i + 64 <= haystack.len) : (i += 64) {
+                const c0: V = haystack[i..][0..16].*;
+                const c1: V = haystack[i + 16 ..][0..16].*;
+                const c2: V = haystack[i + 32 ..][0..16].*;
+                const c3: V = haystack[i + 48 ..][0..16].*;
+                const h0 = (c0 | bit20) == lower;
+                const h1 = (c1 | bit20) == lower;
+                const h2 = (c2 | bit20) == lower;
+                const h3 = (c3 | bit20) == lower;
+                if (@reduce(.Or, h0 | h1 | h2 | h3)) {
+                    if (@reduce(.Or, h0)) return i + @ctz(@as(u16, @bitCast(h0)));
+                    if (@reduce(.Or, h1)) return i + 16 + @ctz(@as(u16, @bitCast(h1)));
+                    if (@reduce(.Or, h2)) return i + 32 + @ctz(@as(u16, @bitCast(h2)));
+                    return i + 48 + @ctz(@as(u16, @bitCast(h3)));
+                }
+            }
+            while (i + 16 <= haystack.len) : (i += 16) {
+                const chunk: V = haystack[i..][0..16].*;
+                const hit = (chunk | bit20) == lower;
+                if (@reduce(.Or, hit)) return i + @ctz(@as(u16, @bitCast(hit)));
+            }
+        } else {
+            const vlo: V = @splat(lo);
+            const vhi: V = @splat(hi);
+            while (i + 16 <= haystack.len) : (i += 16) {
+                const chunk: V = haystack[i..][0..16].*;
+                const hit = (chunk == vlo) | (chunk == vhi);
+                if (@reduce(.Or, hit)) return i + @ctz(@as(u16, @bitCast(hit)));
+            }
         }
         while (i < haystack.len) : (i += 1) {
             const c = haystack[i];
@@ -684,27 +735,33 @@ pub const Regex = struct {
             // first/last-byte memmem, which collapses common-first-byte false
             // positives (e.g. the many `f`s when scanning for `fn`).
             const input = self.input;
-            const V = @Vector(32, u8);
+            const V = @Vector(16, u8);
             const v_lo0: V = @splat(self.lo0);
             const v_hi0: V = @splat(self.hi0);
             const v_loL: V = @splat(self.loL);
             const v_hiL: V = @splat(self.hiL);
+            const bit20: V = @splat(0x20);
+            const ci0 = (self.lo0 ^ self.hi0) == 0x20;
+            const ciL = (self.loL ^ self.hiL) == 0x20;
             const lastoff = len - 1;
             while (!self.done) {
                 var i = self.pos;
-                while (i + 32 + lastoff <= input.len) : (i += 32) {
-                    const first: V = input[i..][0..32].*;
-                    const lastv: V = input[i + lastoff ..][0..32].*;
-                    const mf = (first == v_lo0) | (first == v_hi0);
-                    const ml = (lastv == v_loL) | (lastv == v_hiL);
-                    var bits: u32 = @bitCast(mf & ml);
-                    while (bits != 0) {
-                        const j = i + @ctz(bits);
-                        if (j <= self.last and std.ascii.eqlIgnoreCase(input[j .. j + len], self.lit)) {
-                            self.pos = j + len; // non-overlapping
-                            return j;
+                while (i + 16 + lastoff <= input.len) : (i += 16) {
+                    const first: V = input[i..][0..16].*;
+                    const lastv: V = input[i + lastoff ..][0..16].*;
+                    const mf = if (self.lo0 == self.hi0) (first == v_lo0) else if (ci0) ((first | bit20) == v_lo0) else ((first == v_lo0) | (first == v_hi0));
+                    const ml = if (self.loL == self.hiL) (lastv == v_loL) else if (ciL) ((lastv | bit20) == v_loL) else ((lastv == v_loL) | (lastv == v_hiL));
+                    const hit = mf & ml;
+                    if (@reduce(.Or, hit)) {
+                        var bits: u16 = @bitCast(hit);
+                        while (bits != 0) {
+                            const j = i + @ctz(bits);
+                            if (j <= self.last and std.ascii.eqlIgnoreCase(input[j .. j + len], self.lit)) {
+                                self.pos = j + len; // non-overlapping
+                                return j;
+                            }
+                            bits &= bits - 1;
                         }
-                        bits &= bits - 1;
                     }
                 }
                 // Scalar tail.
@@ -1051,6 +1108,19 @@ pub const Regex = struct {
         for (set) |s| {
             if (pos + s.len <= input.len and
                 std.mem.eql(u8, input[pos .. pos + s.len], s))
+            {
+                if (self.flags.ecmascript) return s.len;
+                best = @max(best, s.len);
+            }
+        }
+        return best;
+    }
+
+    fn literalAtCI(self: *const Regex, set: []const []const u8, input: []const u8, pos: usize) usize {
+        var best: usize = 0;
+        for (set) |s| {
+            if (pos + s.len <= input.len and
+                std.ascii.eqlIgnoreCase(input[pos .. pos + s.len], s))
             {
                 if (self.flags.ecmascript) return s.len;
                 best = @max(best, s.len);
@@ -1411,7 +1481,10 @@ pub const Regex = struct {
             }
             return false;
         };
-        // Literal-alternation fast path.
+        // Literal-alternation fast path: SIMD Teddy (up to 64 literals, CS or CI) or LiteralSetScanner.
+        if (self.teddy) |*t| {
+            return t.view.find(input, 0) != null;
+        }
         if (self.opt_info.literal_set) |set| {
             if (!self.flags.case_insensitive) {
                 const scanner = LiteralSetScanner.init(set, self.opt_info.first_bytes);
@@ -1686,7 +1759,17 @@ pub const Regex = struct {
             }
             return null;
         };
-        // Literal-alternation fast path: leftmost position, then `literalAt`.
+        // Literal-alternation fast path: SIMD Teddy or LiteralSetScanner, then `literalAt`.
+        if (self.teddy) |*t| if (self.opt_info.literal_set) |set| {
+            if (t.view.find(input, 0)) |hit| {
+                const best = if (self.flags.case_insensitive)
+                    self.literalAtCI(set, input, hit.start)
+                else
+                    self.literalAt(set, input, hit.start);
+                if (best > 0) return Match{ .slice = input[hit.start .. hit.start + best], .start = hit.start, .end = hit.start + best };
+            }
+            return null;
+        };
         if (self.opt_info.literal_set) |set| {
             if (!self.flags.case_insensitive) {
                 const scanner = LiteralSetScanner.init(set, self.opt_info.first_bytes);
@@ -2008,7 +2091,24 @@ pub const Regex = struct {
             }
             return matches.toOwnedSlice(allocator);
         };
-        // Literal-alternation fast path: each leftmost match, ended by `literalAt`.
+        // Literal-alternation fast path: SIMD Teddy or LiteralSetScanner, ended by `literalAt`.
+        if (self.teddy) |*t| if (self.opt_info.literal_set) |set| {
+            while (pos < input.len) {
+                const hit = t.view.find(input, pos) orelse break;
+                const start = hit.start;
+                const best = if (self.flags.case_insensitive)
+                    self.literalAtCI(set, input, start)
+                else
+                    self.literalAt(set, input, start);
+                if (best > 0) {
+                    try matches.append(allocator, Match{ .slice = input[start .. start + best], .start = start, .end = start + best });
+                    pos = start + best;
+                } else {
+                    pos = start + 1;
+                }
+            }
+            return matches.toOwnedSlice(allocator);
+        };
         if (self.opt_info.literal_set) |set| {
             if (!self.flags.case_insensitive) {
                 const scanner = LiteralSetScanner.init(set, self.opt_info.first_bytes);
@@ -2449,7 +2549,24 @@ pub const Regex = struct {
             }
             return n;
         };
-        // Literal-alternation: the `literalAt` match at each candidate.
+        // Literal-alternation: SIMD Teddy or LiteralSetScanner, ended by `literalAt`.
+        if (self.teddy) |*t| if (self.opt_info.literal_set) |set| {
+            while (pos < input.len) {
+                const hit = t.view.find(input, pos) orelse break;
+                const start = hit.start;
+                const best = if (self.flags.case_insensitive)
+                    self.literalAtCI(set, input, start)
+                else
+                    self.literalAt(set, input, start);
+                if (best > 0) {
+                    n += 1;
+                    pos = start + best;
+                } else {
+                    pos = start + 1;
+                }
+            }
+            return n;
+        };
         if (self.opt_info.literal_set) |set| {
             if (!self.flags.case_insensitive) {
                 const scanner = LiteralSetScanner.init(set, self.opt_info.first_bytes);
