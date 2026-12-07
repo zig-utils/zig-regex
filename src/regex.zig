@@ -274,19 +274,25 @@ pub const Regex = struct {
         // several matches a backtracker reports, never whether one exists or where the
         // leftmost one starts, so they are no reason to leave the Thompson route here.
         const span_only = !captures;
+        const byte_linear_captures = flags.bytes and !flags.ecmascript and
+            tree.capture_count > 0 and hasSingleEntryCaptures(tree.root, false, true) and
+            hasInlineModifier(tree.root);
         const ordered_captures = span_only or (flags.ecmascript and
-            (tree.capture_count == 0 or hasSingleEntryCaptures(tree.root, false) or
-                (tree.capture_count == 1 and hasSpanningAssertionCapture(tree.root))));
+            (tree.capture_count == 0 or hasSingleEntryCaptures(tree.root, false, false) or
+                (tree.capture_count == 1 and hasSpanningAssertionCapture(tree.root)))) or
+            byte_linear_captures;
         // Inline modifiers (`(?i)`, `(?s:..)`, `(?-i:..)`, `(?m:..)`) only
         // change which bytes an atom accepts and what `^`/`$` mean where they
         // sit, which a byte-mode automaton can encode directly (see
-        // `Compiler.initScopedModes`), so a capture-free byte-mode compile
-        // keeps them on the Thompson route (#51). `Regex.compile` keeps them on
-        // the backtracker, which honours them per scope too.
-        const scoped_modes = span_only and flags.bytes and !flags.ecmascript and hasInlineModifier(tree.root);
+        // `Compiler.initScopedModes`). Keep byte-mode patterns on the linear
+        // Thompson route when capture-free or with Thompson-safe single-entry
+        // captures (#51).
+        const scoped_modes = (span_only or byte_linear_captures) and flags.bytes and !flags.ecmascript and hasInlineModifier(tree.root);
         var needs_backtracking = requiresBacktracking(tree.root, flags, ordered_captures, scoped_modes);
         if (!needs_backtracking and tree.capture_count > 0) {
-            onepass_plan = try onepass.build(allocator, tree.root, tree.capture_count, flags);
+            if (!scoped_modes) {
+                onepass_plan = try onepass.build(allocator, tree.root, tree.capture_count, flags);
+            }
             if (onepass_plan == null and hasAmbiguousCaptureBoundary(tree.root, flags))
                 needs_backtracking = true;
         }
@@ -3697,18 +3703,18 @@ fn hasSpanningAssertionCapture(root: *ast.Node) bool {
 // the first capture history: later continuations cannot observe it (backrefs
 // and capture-bearing assertions still require the backtracker). Repeated
 // captures need separate empty-iteration/reset reasoning and stay excluded.
-fn hasSingleEntryCaptures(node: *ast.Node, repeated: bool) bool {
+fn hasSingleEntryCaptures(node: *ast.Node, repeated: bool, allow_inline_mod: bool) bool {
     return switch (node.node_type) {
         .group => (node.data.group.capture_index == null or !repeated) and
-            node.data.group.mod == null and hasSingleEntryCaptures(node.data.group.child, repeated),
-        .concat => hasSingleEntryCaptures(node.data.concat.left, repeated) and
-            hasSingleEntryCaptures(node.data.concat.right, repeated),
-        .alternation => hasSingleEntryCaptures(node.data.alternation.left, repeated) and
-            hasSingleEntryCaptures(node.data.alternation.right, repeated),
-        .star => hasSingleEntryCaptures(node.data.star.child, true),
-        .plus => hasSingleEntryCaptures(node.data.plus.child, true),
-        .optional => hasSingleEntryCaptures(node.data.optional.child, true),
-        .repeat => hasSingleEntryCaptures(node.data.repeat.child, true),
+            (allow_inline_mod or node.data.group.mod == null) and hasSingleEntryCaptures(node.data.group.child, repeated, allow_inline_mod),
+        .concat => hasSingleEntryCaptures(node.data.concat.left, repeated, allow_inline_mod) and
+            hasSingleEntryCaptures(node.data.concat.right, repeated, allow_inline_mod),
+        .alternation => hasSingleEntryCaptures(node.data.alternation.left, repeated, allow_inline_mod) and
+            hasSingleEntryCaptures(node.data.alternation.right, repeated, allow_inline_mod),
+        .star => hasSingleEntryCaptures(node.data.star.child, true, allow_inline_mod),
+        .plus => hasSingleEntryCaptures(node.data.plus.child, true, allow_inline_mod),
+        .optional => hasSingleEntryCaptures(node.data.optional.child, true, allow_inline_mod),
+        .repeat => hasSingleEntryCaptures(node.data.repeat.child, true, allow_inline_mod),
         .lookahead, .lookbehind, .backref => false,
         else => true,
     };
@@ -6380,4 +6386,24 @@ test "PCRE mode matches a lookbehind forwards, as PCRE2 does" {
             } else try std.testing.expect(!m.captures_present[i]);
         }
     }
+}
+
+test "byte-mode inline modifier with single-entry capture stays on Thompson NFA (CRS 942521)" {
+    const allocator = std.testing.allocator;
+    const pattern = "(?i)^(?:[^']*?(?:'[^']*?'[^']*?)*?'|[^\"]*?(?:\"[^\"]*?\"[^\"]*?)*?\"|[^`]*?(?:`[^`]*?`[^`]*?)*?`)[\\s\\x0b]*([0-9A-Z_a-z]+)\\b";
+    var re = try Regex.compileWithFlags(allocator, pattern, .{ .bytes = true, .dot_all = true, .multiline = true });
+    defer re.deinit();
+    try std.testing.expectEqual(EngineType.thompson_nfa, re.engine_type);
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(allocator);
+    for (0..1060) |_| try buf.appendSlice(allocator, "'.");
+    try buf.appendSlice(allocator, "'or");
+
+    var found = (try re.find(buf.items)) orelse return error.TestExpectedMatch;
+    defer found.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), found.start);
+    try std.testing.expectEqual(buf.items.len, found.end);
+    try std.testing.expect(found.captures_present[0]);
+    try std.testing.expectEqualStrings("or", buf.items[found.capture_spans[0][0]..found.capture_spans[0][1]]);
 }

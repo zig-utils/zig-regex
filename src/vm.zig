@@ -227,7 +227,7 @@ pub const VM = struct {
 
     /// Check if the pattern matches at a specific position in the input
     pub fn matchAt(self: *VM, input: []const u8, start_pos: usize) !?MatchResult {
-        if (self.flags.ecmascript) return self.matchAtLeftmostFirst(input, start_pos);
+        if (self.flags.ecmascript or (self.flags.bytes and self.num_captures > 0)) return self.matchAtLeftmostFirst(input, start_pos);
         return self.matchAtLongest(input, start_pos);
     }
 
@@ -551,7 +551,7 @@ pub const VM = struct {
 
     /// Find the first match anywhere in the input in a single O(n) pass.
     pub fn find(self: *VM, input: []const u8) !?MatchResult {
-        if (self.flags.ecmascript) return self.runLeftmostFirst(input, 0, false);
+        if (self.flags.ecmascript or (self.flags.bytes and self.num_captures > 0)) return self.runLeftmostFirst(input, 0, false);
         return self.runLongest(input, 0, false);
     }
 
