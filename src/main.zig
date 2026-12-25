@@ -15,6 +15,8 @@ const usage_text =
     \\  -g           Find all matches (global)
     \\  -i           Case-insensitive matching
     \\  -m           Multiline mode (^ and $ match line boundaries)
+    \\  -s           Dot-all mode (. matches a newline too)
+    \\  -x           Extended mode (ignore whitespace and # comments in the pattern)
     \\  -L           Print lines that match the pattern
     \\  -c           Print count of lines that match the pattern
     \\  -r <repl>    Replace matches with <repl> ($0/$& = full match, $1-$9 = captures)
@@ -22,7 +24,20 @@ const usage_text =
     \\  -v           Print version
     \\  -h           Print this help
     \\
+    \\Short options combine: -gi is -g -i, and -gr <repl> is -g -r <repl>.
+    \\
+    \\Exit status: 0 when something matched, 1 when nothing did, 2 on an error.
+    \\
 ;
+
+/// Exit status of an error, told apart from "no match" (1) as grep does.
+const exit_error = 2;
+
+fn fail(stderr: *Io.Writer, comptime format: []const u8, args: anytype) !noreturn {
+    try stderr.print("error: " ++ format ++ "\n", args);
+    try stderr.flush();
+    std.process.exit(exit_error);
+}
 
 pub fn main(init: std.process.Init) !void {
     // Release-grade thread-safe allocator: `init.gpa` is a debug/locking
@@ -36,6 +51,8 @@ pub fn main(init: std.process.Init) !void {
 
     var case_insensitive = false;
     var multiline = false;
+    var dot_all = false;
+    var extended = false;
     var global = false;
     var line_grep = false;
     var line_count_only = false;
@@ -66,45 +83,40 @@ pub fn main(init: std.process.Init) !void {
                 try stdout.writeAll(usage_text);
                 try stdout.flush();
                 return;
-            } else if (std.mem.eql(u8, arg, "-i")) {
-                case_insensitive = true;
-            } else if (std.mem.eql(u8, arg, "-m")) {
-                multiline = true;
-            } else if (std.mem.eql(u8, arg, "-g")) {
-                global = true;
-            } else if (std.mem.eql(u8, arg, "-L")) {
-                line_grep = true;
-            } else if (std.mem.eql(u8, arg, "-c")) {
-                line_grep = true;
-                line_count_only = true;
-            } else if (std.mem.eql(u8, arg, "-r")) {
-                i += 1;
-                if (i >= args.len) {
-                    try stderr.writeAll("error: -r requires a replacement string\n");
-                    try stderr.flush();
-                    std.process.exit(1);
-                }
-                replacement = args[i];
             } else {
-                try stderr.print("error: unknown option: {s}\n", .{arg});
-                try stderr.flush();
-                std.process.exit(1);
+                // Short options, on their own or combined (`-gi`).
+                for (arg[1..]) |option| switch (option) {
+                    'i' => case_insensitive = true,
+                    'm' => multiline = true,
+                    's' => dot_all = true,
+                    'x' => extended = true,
+                    'g' => global = true,
+                    'L' => line_grep = true,
+                    'c' => {
+                        line_grep = true;
+                        line_count_only = true;
+                    },
+                    'r' => {
+                        // The next argument, wherever `r` stands in the group.
+                        i += 1;
+                        if (i >= args.len) try fail(stderr, "-r requires a replacement string", .{});
+                        replacement = args[i];
+                    },
+                    else => try fail(stderr, "unknown option: {s}", .{arg}),
+                };
+                if (arg.len == 1) try fail(stderr, "unknown option: {s}", .{arg});
             }
         } else if (pattern_str == null) {
             pattern_str = arg;
         } else if (input_str == null) {
             input_str = arg;
         } else {
-            try stderr.print("error: unexpected argument: {s}\n", .{arg});
-            try stderr.flush();
-            std.process.exit(1);
+            try fail(stderr, "unexpected argument: {s}", .{arg});
         }
     }
 
     if (line_grep and replacement != null) {
-        try stderr.writeAll("error: -r cannot be combined with -L or -c\n");
-        try stderr.flush();
-        std.process.exit(1);
+        try fail(stderr, "-r cannot be combined with -L or -c", .{});
     }
 
     const pattern = pattern_str orelse {
@@ -117,10 +129,10 @@ pub fn main(init: std.process.Init) !void {
     var re = regex.Regex.compileWithFlags(allocator, pattern, .{
         .case_insensitive = case_insensitive,
         .multiline = multiline,
+        .dot_all = dot_all,
+        .extended = extended,
     }) catch |err| {
-        try stderr.print("error: invalid pattern: {s}\n", .{@errorName(err)});
-        try stderr.flush();
-        std.process.exit(1);
+        try fail(stderr, "invalid pattern: {s}", .{@errorName(err)});
     };
     defer re.deinit();
 
@@ -147,9 +159,7 @@ pub fn main(init: std.process.Init) !void {
         // Count matching lines (the `grep -c` workload). Uses the whole-buffer
         // literal fast path when applicable, else single-pass isMatch per line.
         const n = re.countMatchingLinesParallel(input) catch |err| {
-            try stderr.print("error: match failed: {s}\n", .{@errorName(err)});
-            try stderr.flush();
-            std.process.exit(1);
+            try fail(stderr, "match failed: {s}", .{@errorName(err)});
         };
         try stdout.print("{d}\n", .{n});
         try stdout.flush();
@@ -174,9 +184,7 @@ pub fn main(init: std.process.Init) !void {
         };
         var sink = Sink{ .w = stdout, .input = input };
         re.forMatchingLines(input, &sink, Sink.emit) catch |err| {
-            try stderr.print("error: match failed: {s}\n", .{@errorName(err)});
-            try stderr.flush();
-            std.process.exit(1);
+            try fail(stderr, "match failed: {s}", .{@errorName(err)});
         };
         try stdout.flush();
         if (sink.n == 0) std.process.exit(1);
@@ -186,15 +194,11 @@ pub fn main(init: std.process.Init) !void {
     if (replacement) |repl| {
         const result = if (global)
             re.replaceAll(allocator, input, repl) catch |err| {
-                try stderr.print("error: replace failed: {s}\n", .{@errorName(err)});
-                try stderr.flush();
-                std.process.exit(1);
+                try fail(stderr, "replace failed: {s}", .{@errorName(err)});
             }
         else
             re.replace(allocator, input, repl) catch |err| {
-                try stderr.print("error: replace failed: {s}\n", .{@errorName(err)});
-                try stderr.flush();
-                std.process.exit(1);
+                try fail(stderr, "replace failed: {s}", .{@errorName(err)});
             };
         defer allocator.free(result);
         try stdout.writeAll(result);
@@ -204,9 +208,7 @@ pub fn main(init: std.process.Init) !void {
         try stdout.flush();
     } else if (global) {
         const matches = re.findAll(allocator, input) catch |err| {
-            try stderr.print("error: match failed: {s}\n", .{@errorName(err)});
-            try stderr.flush();
-            std.process.exit(1);
+            try fail(stderr, "match failed: {s}", .{@errorName(err)});
         };
         defer {
             for (matches) |*m| {
@@ -223,9 +225,7 @@ pub fn main(init: std.process.Init) !void {
         try stdout.flush();
     } else {
         if (re.find(input) catch |err| {
-            try stderr.print("error: match failed: {s}\n", .{@errorName(err)});
-            try stderr.flush();
-            std.process.exit(1);
+            try fail(stderr, "match failed: {s}", .{@errorName(err)});
         }) |match| {
             var mut_match = match;
             defer mut_match.deinit(allocator);
