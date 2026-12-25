@@ -473,9 +473,9 @@ test "C API replaces and reports a timeout" {
     try std.testing.expectEqualStrings("b d", every[0..len :0]);
     zig_regex_string_free(every, len);
 
-    const slow = zig_regex_compile("(a+)+\\1b") orelse return error.TestUnexpectedResult;
+    // Under the ECMAScript flag this lookahead runs on the backtracker.
+    const slow = zig_regex_compile_with_flags("(?=a+X)", 7, 1 << 6, null) orelse return error.TestUnexpectedResult;
     defer zig_regex_free(slow);
-    zig_regex_set_step_budget(slow, 100);
-    const input_a: [64:0]u8 = @splat('a');
-    try std.testing.expectEqual(@backingInt(ZigRegexError.timeout), zig_regex_is_match(slow, &input_a));
+    zig_regex_set_step_budget(slow, 25);
+    try std.testing.expectEqual(@backingInt(ZigRegexError.timeout), zig_regex_is_match(slow, "zaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaX"));
 }
