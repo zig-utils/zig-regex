@@ -1,23 +1,23 @@
+//! C API of the regex library, for C, C++, Python's ctypes and the like.
+//! `zig build lib` builds it as a static and a shared library; `src/zig_regex.h`
+//! declares and documents it.
+//!
+//! ```c
+//! #include "zig_regex.h"
+//!
+//! ZigRegex* regex = zig_regex_compile("\\d+");
+//! if (regex) {
+//!     int matches = zig_regex_is_match(regex, "test 123");
+//!     printf("Matches: %d\n", matches);
+//!     zig_regex_free(regex);
+//! }
+//! ```
+
 const std = @import("std");
+const common = @import("common.zig");
 const Regex = @import("regex.zig").Regex;
 const Match = @import("regex.zig").Match;
 
-/// C FFI for the Zig regex library
-///
-/// This module provides a C-compatible API for using the regex library
-/// from other languages (C, C++, Python via ctypes, etc.)
-///
-/// Example usage from C:
-/// ```c
-/// #include "zig_regex.h"
-///
-/// ZigRegex* regex = zig_regex_compile("\\d+");
-/// if (regex) {
-///     int matches = zig_regex_is_match(regex, "test 123");
-///     printf("Matches: %d\n", matches);
-///     zig_regex_free(regex);
-/// }
-/// ```
 /// Opaque handle to a compiled regex
 pub const ZigRegex = opaque {};
 
@@ -32,10 +32,38 @@ pub const ZigRegexError = enum(c_int) {
     out_of_memory = -3,
     no_match = -4,
     null_pointer = -5,
+    match_error = -6,
+    timeout = -7,
 };
 
-// Global allocator for C API (uses C allocator)
 const c_allocator = std.heap.c_allocator;
+
+fn asRegex(regex: *const ZigRegex) *const Regex {
+    return @ptrCast(@alignCast(regex));
+}
+
+fn asMatch(match: *const ZigMatch) *const CMatch {
+    return @ptrCast(@alignCast(match));
+}
+
+fn setError(out: ?*c_int, code: ZigRegexError) void {
+    if (out) |o| o.* = @backingInt(code);
+}
+
+/// The code of an error met while searching a compiled pattern.
+fn searchError(err: anyerror) ZigRegexError {
+    return switch (err) {
+        error.OutOfMemory => .out_of_memory,
+        error.Timeout => .timeout,
+        else => .match_error,
+    };
+}
+
+/// The input as a slice; NULL is allowed for an empty one.
+fn inputSlice(ptr: ?[*]const u8, len: usize) ?[]const u8 {
+    if (ptr) |p| return p[0..len];
+    return if (len == 0) "" else null;
+}
 
 /// C-owned match wrapper holding a null-terminated copy of the matched text so
 /// `zig_match_get_text` never overreads past `match.slice` or dangles if the
@@ -62,6 +90,70 @@ export fn zig_regex_compile(pattern: ?[*:0]const u8) ?*ZigRegex {
     return @ptrCast(regex_ptr);
 }
 
+/// `CompileFlags` from the `ZIG_REGEX_*` bits of the header, or null when a bit
+/// that no flag has is set.
+fn decodeFlags(bits: u32) ?common.CompileFlags {
+    if (bits >= 1 << 8) return null;
+    return .{
+        .case_insensitive = bits & (1 << 0) != 0,
+        .multiline = bits & (1 << 1) != 0,
+        .dot_all = bits & (1 << 2) != 0,
+        .extended = bits & (1 << 3) != 0,
+        .unicode = bits & (1 << 4) != 0,
+        .unicode_sets = bits & (1 << 5) != 0,
+        .ecmascript = bits & (1 << 6) != 0,
+        .bytes = bits & (1 << 7) != 0,
+    };
+}
+
+/// Compile `pattern_len` bytes of pattern under `flags` (`ZIG_REGEX_*` bits).
+///
+/// Returns NULL on error, with the reason in `error_code` unless that is NULL.
+export fn zig_regex_compile_with_flags(pattern: ?[*]const u8, pattern_len: usize, flags: u32, error_code: ?*c_int) ?*ZigRegex {
+    const source = inputSlice(pattern, pattern_len) orelse {
+        setError(error_code, .null_pointer);
+        return null;
+    };
+    const compile_flags = decodeFlags(flags) orelse {
+        setError(error_code, .compile_error);
+        return null;
+    };
+    const regex_ptr = c_allocator.create(Regex) catch {
+        setError(error_code, .out_of_memory);
+        return null;
+    };
+    regex_ptr.* = Regex.compileWithFlags(c_allocator, source, compile_flags) catch |err| {
+        c_allocator.destroy(regex_ptr);
+        setError(error_code, switch (err) {
+            error.OutOfMemory => .out_of_memory,
+            // Valid, but over a limit of the engine.
+            error.PatternTooComplex, error.NestingTooDeep, error.TooManyStates, error.TooManyCaptures => .compile_error,
+            else => .invalid_pattern,
+        });
+        return null;
+    };
+    setError(error_code, .ok);
+    return @ptrCast(regex_ptr);
+}
+
+/// The number of capture groups in the pattern, the whole match not included.
+export fn zig_regex_capture_count(regex: ?*const ZigRegex) usize {
+    return asRegex(regex orelse return 0).capture_count;
+}
+
+/// The number of the capture group called `name`, 0 when there is none.
+export fn zig_regex_capture_index(regex: ?*const ZigRegex, name: ?[*:0]const u8) usize {
+    const r = regex orelse return 0;
+    return asRegex(r).getCaptureIndex(std.mem.span(name orelse return 0)) orelse 0;
+}
+
+/// Limit the steps one search may take on the backtracking engine; a search
+/// that runs out reports a timeout.
+export fn zig_regex_set_step_budget(regex: ?*ZigRegex, steps: usize) void {
+    const r: *Regex = @ptrCast(@alignCast(regex orelse return));
+    r.setStepBudget(steps);
+}
+
 /// Free a compiled regex
 export fn zig_regex_free(regex: ?*ZigRegex) void {
     if (regex) |r| {
@@ -78,14 +170,105 @@ export fn zig_regex_is_match(regex: ?*const ZigRegex, input: ?[*:0]const u8) c_i
     const r = regex orelse return @backingInt(ZigRegexError.null_pointer);
     const inp = input orelse return @backingInt(ZigRegexError.null_pointer);
 
-    const regex_ptr: *const Regex = @ptrCast(@alignCast(r));
-    const input_slice = std.mem.span(inp);
+    const text = std.mem.span(inp);
+    return zig_regex_is_match_n(r, text.ptr, text.len);
+}
 
-    const result = regex_ptr.isMatch(input_slice) catch |err| return switch (err) {
-        error.OutOfMemory => @backingInt(ZigRegexError.out_of_memory),
-        else => @backingInt(ZigRegexError.compile_error),
+/// `zig_regex_is_match` over `input_len` bytes, which may contain NUL.
+export fn zig_regex_is_match_n(regex: ?*const ZigRegex, input: ?[*]const u8, input_len: usize) c_int {
+    const r = regex orelse return @backingInt(ZigRegexError.null_pointer);
+    const slice = inputSlice(input, input_len) orelse return @backingInt(ZigRegexError.null_pointer);
+    const matched = asRegex(r).isMatch(slice) catch |err| return @backingInt(searchError(err));
+    return @intFromBool(matched);
+}
+
+/// The number of matches in `input_len` bytes, or a negative error code.
+export fn zig_regex_count(regex: ?*const ZigRegex, input: ?[*]const u8, input_len: usize) isize {
+    const r = regex orelse return @backingInt(ZigRegexError.null_pointer);
+    const slice = inputSlice(input, input_len) orelse return @backingInt(ZigRegexError.null_pointer);
+    const n = asRegex(r).count(slice) catch |err| return @backingInt(searchError(err));
+    return std.math.cast(isize, n) orelse std.math.maxInt(isize);
+}
+
+/// Wrap `match`, which this takes over, with a NUL-terminated copy of its text.
+fn createMatch(match: Match) error{OutOfMemory}!*ZigMatch {
+    var owned = match;
+    errdefer owned.deinit(c_allocator);
+    const text_z = try c_allocator.dupeSentinel(u8, match.slice, 0);
+    errdefer c_allocator.free(text_z);
+    const match_ptr = try c_allocator.create(CMatch);
+    match_ptr.* = .{ .match = match, .text_z = text_z };
+    return @ptrCast(match_ptr);
+}
+
+/// Find the first match at or after byte `start` of `input_len` bytes. `^`,
+/// `\b` and lookbehind see the bytes before `start`.
+///
+/// Returns NULL without a match (`error_code` is no_match) or on an error.
+export fn zig_regex_find_at(regex: ?*const ZigRegex, input: ?[*]const u8, input_len: usize, start: usize, error_code: ?*c_int) ?*ZigMatch {
+    const slice = inputSlice(input, input_len);
+    if (regex == null or slice == null) {
+        setError(error_code, .null_pointer);
+        return null;
+    }
+    const found = if (start > input_len) null else asRegex(regex.?).findFrom(slice.?, start) catch |err| {
+        setError(error_code, searchError(err));
+        return null;
     };
-    return if (result) 1 else 0;
+    const match = found orelse {
+        setError(error_code, .no_match);
+        return null;
+    };
+    const result = createMatch(match) catch {
+        setError(error_code, .out_of_memory);
+        return null;
+    };
+    setError(error_code, .ok);
+    return result;
+}
+
+/// Replace the first match, or every match when `all` is not 0. `$1`, `${name}`
+/// and `$&` in the replacement stand for what the groups matched.
+///
+/// Returns a NUL-terminated string to free with `zig_regex_string_free`, its
+/// length in `result_len` unless that is NULL; NULL on an error.
+export fn zig_regex_replace(
+    regex: ?*const ZigRegex,
+    input: ?[*]const u8,
+    input_len: usize,
+    replacement: ?[*]const u8,
+    replacement_len: usize,
+    all: c_int,
+    result_len: ?*usize,
+    error_code: ?*c_int,
+) ?[*:0]u8 {
+    const text = inputSlice(input, input_len);
+    const with = inputSlice(replacement, replacement_len);
+    if (regex == null or text == null or with == null) {
+        setError(error_code, .null_pointer);
+        return null;
+    }
+    const r = asRegex(regex.?);
+    const replaced = (if (all != 0)
+        r.replaceAll(c_allocator, text.?, with.?)
+    else
+        r.replace(c_allocator, text.?, with.?)) catch |err| {
+        setError(error_code, searchError(err));
+        return null;
+    };
+    defer c_allocator.free(replaced);
+    const result = c_allocator.dupeSentinel(u8, replaced, 0) catch {
+        setError(error_code, .out_of_memory);
+        return null;
+    };
+    if (result_len) |len| len.* = result.len;
+    setError(error_code, .ok);
+    return result.ptr;
+}
+
+/// Free a string `zig_regex_replace` returned, given its length.
+export fn zig_regex_string_free(string: ?[*:0]u8, len: usize) void {
+    if (string) |s| c_allocator.free(s[0..len :0]);
 }
 
 /// Find the first match in a string
@@ -100,22 +283,7 @@ export fn zig_regex_find(regex: ?*const ZigRegex, input: ?[*:0]const u8) ?*ZigMa
     const input_slice = std.mem.span(inp);
 
     const maybe_match = regex_ptr.find(input_slice) catch return null;
-    if (maybe_match) |match| {
-        var mut_match = match;
-        const text_z = c_allocator.dupeSentinel(u8, match.slice, 0) catch {
-            mut_match.deinit(c_allocator);
-            return null;
-        };
-        const match_ptr = c_allocator.create(CMatch) catch {
-            c_allocator.free(text_z);
-            mut_match.deinit(c_allocator);
-            return null;
-        };
-        match_ptr.* = .{ .match = match, .text_z = text_z };
-        return @ptrCast(match_ptr);
-    }
-
-    return null;
+    return createMatch(maybe_match orelse return null) catch null;
 }
 
 /// Get the matched substring (null-terminated, owned by the match).
@@ -143,6 +311,27 @@ export fn zig_match_get_end(match: ?*const ZigMatch) c_int {
     return @intCast(match_ptr.match.end);
 }
 
+/// The number of capture groups, whether they took part in the match or not.
+export fn zig_match_capture_count(match: ?*const ZigMatch) usize {
+    return asMatch(match orelse return 0).match.captures.len;
+}
+
+/// Where group `index` matched; 0 is the whole match, 1 the first group.
+///
+/// Returns 1 and sets `start` and `end`, or 0 when the group took no part in
+/// the match or does not exist. Either pointer may be NULL.
+export fn zig_match_get_capture(match: ?*const ZigMatch, index: usize, start: ?*usize, end: ?*usize) c_int {
+    const m = &asMatch(match orelse return 0).match;
+    const span: [2]usize = if (index == 0) .{ m.start, m.end } else span: {
+        if (index > m.capture_spans.len) return 0;
+        if (index <= m.captures_present.len and !m.captures_present[index - 1]) return 0;
+        break :span m.capture_spans[index - 1];
+    };
+    if (start) |s| s.* = span[0];
+    if (end) |e| e.* = span[1];
+    return 1;
+}
+
 /// Free a match result
 export fn zig_match_free(match: ?*ZigMatch) void {
     if (match) |m| {
@@ -158,67 +347,9 @@ export fn zig_regex_version() [*:0]const u8 {
     return @import("build_options").version;
 }
 
-// Header file generator (for documentation)
+/// Write the C header, `src/zig_regex.h`.
 pub fn generateHeader(writer: anytype) !void {
-    try writer.writeAll(
-        \\#ifndef ZIG_REGEX_H
-        \\#define ZIG_REGEX_H
-        \\
-        \\#ifdef __cplusplus
-        \\extern "C" {
-        \\#endif
-        \\
-        \\#include <stddef.h>
-        \\#include <stdbool.h>
-        \\
-        \\/* Opaque types */
-        \\typedef struct ZigRegex ZigRegex;
-        \\typedef struct ZigMatch ZigMatch;
-        \\
-        \\/* Error codes */
-        \\typedef enum {
-        \\    ZIG_REGEX_OK = 0,
-        \\    ZIG_REGEX_COMPILE_ERROR = -1,
-        \\    ZIG_REGEX_INVALID_PATTERN = -2,
-        \\    ZIG_REGEX_OUT_OF_MEMORY = -3,
-        \\    ZIG_REGEX_NO_MATCH = -4,
-        \\    ZIG_REGEX_NULL_POINTER = -5,
-        \\} ZigRegexError;
-        \\
-        \\/* Compile a regex pattern */
-        \\ZigRegex* zig_regex_compile(const char* pattern);
-        \\
-        \\/* Free a compiled regex */
-        \\void zig_regex_free(ZigRegex* regex);
-        \\
-        \\/* Check if pattern matches string (returns 1=match, 0=no match, < 0=error code) */
-        \\int zig_regex_is_match(const ZigRegex* regex, const char* input);
-        \\
-        \\/* Find first match in string (returns NULL if no match) */
-        \\ZigMatch* zig_regex_find(const ZigRegex* regex, const char* input);
-        \\
-        \\/* Get matched text from match result */
-        \\const char* zig_match_get_text(const ZigMatch* match);
-        \\
-        \\/* Get start position of match */
-        \\int zig_match_get_start(const ZigMatch* match);
-        \\
-        \\/* Get end position of match */
-        \\int zig_match_get_end(const ZigMatch* match);
-        \\
-        \\/* Free a match result */
-        \\void zig_match_free(ZigMatch* match);
-        \\
-        \\/* Get library version */
-        \\const char* zig_regex_version(void);
-        \\
-        \\#ifdef __cplusplus
-        \\}
-        \\#endif
-        \\
-        \\#endif /* ZIG_REGEX_H */
-        \\
-    );
+    try writer.writeAll(@embedFile("zig_regex.h"));
 }
 
 test "C API header generation" {
@@ -256,4 +387,70 @@ test "C API null safety and owned null-terminated match text" {
     try std.testing.expectEqualStrings("123", std.mem.span(txt));
     try std.testing.expectEqual(@as(c_int, 3), zig_match_get_start(m));
     try std.testing.expectEqual(@as(c_int, 6), zig_match_get_end(m));
+}
+
+test "C API compile errors carry a code" {
+    var code: c_int = 1;
+    try std.testing.expect(zig_regex_compile_with_flags("(", 1, 0, &code) == null);
+    try std.testing.expectEqual(@backingInt(ZigRegexError.invalid_pattern), code);
+    try std.testing.expect(zig_regex_compile_with_flags("a", 1, 1 << 31, &code) == null);
+    try std.testing.expectEqual(@backingInt(ZigRegexError.compile_error), code);
+    try std.testing.expect(zig_regex_compile_with_flags(null, 1, 0, &code) == null);
+    try std.testing.expectEqual(@backingInt(ZigRegexError.null_pointer), code);
+}
+
+test "C API searches sized input and reports groups" {
+    var code: c_int = 1;
+    const pattern = "(?<key>[a-z]+)=(\\d+)?";
+    const re = zig_regex_compile_with_flags(pattern, pattern.len, 1 << 0, &code) orelse return error.TestUnexpectedResult;
+    defer zig_regex_free(re);
+    try std.testing.expectEqual(@as(c_int, 0), code);
+    try std.testing.expectEqual(@as(usize, 2), zig_regex_capture_count(re));
+    try std.testing.expectEqual(@as(usize, 1), zig_regex_capture_index(re, "key"));
+    try std.testing.expectEqual(@as(usize, 0), zig_regex_capture_index(re, "other"));
+
+    const input = "\x00AB=12\x00cd=";
+    try std.testing.expectEqual(@as(c_int, 1), zig_regex_is_match_n(re, input, input.len));
+    try std.testing.expectEqual(@as(c_int, 0), zig_regex_is_match_n(re, null, 0));
+    try std.testing.expectEqual(@as(isize, 2), zig_regex_count(re, input, input.len));
+
+    const first = zig_regex_find_at(re, input, input.len, 0, &code) orelse return error.TestUnexpectedResult;
+    defer zig_match_free(first);
+    try std.testing.expectEqualStrings("AB=12", std.mem.span(zig_match_get_text(first).?));
+    try std.testing.expectEqual(@as(usize, 2), zig_match_capture_count(first));
+    var start: usize = 0;
+    var end: usize = 0;
+    try std.testing.expectEqual(@as(c_int, 1), zig_match_get_capture(first, 2, &start, &end));
+    try std.testing.expectEqualStrings("12", input[start..end]);
+
+    const second = zig_regex_find_at(re, input, input.len, end, &code) orelse return error.TestUnexpectedResult;
+    defer zig_match_free(second);
+    try std.testing.expectEqual(@as(c_int, 1), zig_match_get_capture(second, 0, &start, &end));
+    try std.testing.expectEqualStrings("cd=", input[start..end]);
+    try std.testing.expectEqual(@as(c_int, 0), zig_match_get_capture(second, 2, null, null));
+    try std.testing.expectEqual(@as(c_int, 0), zig_match_get_capture(second, 3, null, null));
+
+    try std.testing.expect(zig_regex_find_at(re, input, input.len, end, &code) == null);
+    try std.testing.expectEqual(@backingInt(ZigRegexError.no_match), code);
+    try std.testing.expect(zig_regex_find_at(re, input, input.len, input.len + 1, &code) == null);
+    try std.testing.expectEqual(@backingInt(ZigRegexError.no_match), code);
+}
+
+test "C API replaces and reports a timeout" {
+    const re = zig_regex_compile("(\\w+)@(\\w+)") orelse return error.TestUnexpectedResult;
+    defer zig_regex_free(re);
+    const input = "a@b c@d";
+    var len: usize = 0;
+    const one = zig_regex_replace(re, input, input.len, "$2", 2, 0, &len, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("b c@d", one[0..len :0]);
+    zig_regex_string_free(one, len);
+    const every = zig_regex_replace(re, input, input.len, "$2", 2, 1, &len, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("b d", every[0..len :0]);
+    zig_regex_string_free(every, len);
+
+    const slow = zig_regex_compile("(a+)+\\1b") orelse return error.TestUnexpectedResult;
+    defer zig_regex_free(slow);
+    zig_regex_set_step_budget(slow, 100);
+    const input_a: [64:0]u8 = @splat('a');
+    try std.testing.expectEqual(@backingInt(ZigRegexError.timeout), zig_regex_is_match(slow, &input_a));
 }

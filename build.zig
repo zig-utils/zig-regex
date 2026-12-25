@@ -612,6 +612,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_inline_modifiers_tests.step);
     test_core_step.dependOn(&run_inline_modifiers_tests.step);
 
+    addCApi(b, target, optimize, build_options, test_step, test_core_step);
     addLiterals(b, target, optimize, mod, test_step, test_core_step, install_benchmarks);
 
     // Just like flags, top level steps are also listed in the `--help` menu.
@@ -972,4 +973,50 @@ fn addBenchSuite(
     const run = b.addRunArtifact(suite);
     run.addPassthruArgs();
     bench_step.dependOn(&run.step);
+}
+
+/// `zig build lib`: src/c_api.zig as a static and a shared library, with its
+/// header.
+fn addCApi(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    build_options: *std.Build.Step.Options,
+    test_step: *std.Build.Step,
+    test_core_step: *std.Build.Step,
+) void {
+    const lib_step = b.step("lib", "Build the C libraries and install their header");
+    var static: *std.Build.Step.Compile = undefined;
+    for ([_]std.builtin.LinkMode{ .static, .dynamic }) |linkage| {
+        const lib = b.addLibrary(.{
+            .name = "zig_regex",
+            .linkage = linkage,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/c_api.zig"),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = true,
+                // Other linkers put the static library into executables that
+                // are position independent, and bring no compiler-rt.
+                .pic = true,
+            }),
+        });
+        lib.bundle_compiler_rt = true;
+        lib.root_module.addOptions("build_options", build_options);
+        lib.installHeader(b.path("src/zig_regex.h"), "zig_regex.h");
+        lib_step.dependOn(&b.addInstallArtifact(lib, .{}).step);
+        if (linkage == .static) static = lib;
+    }
+
+    // Compiles the header as C and calls the library through it.
+    const c_test = b.addExecutable(.{
+        .name = "c_api_test",
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+    });
+    c_test.root_module.addCSourceFile(.{ .file = b.path("tests/c_api.c"), .flags = &.{ "-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic" } });
+    c_test.root_module.linkLibrary(static);
+    const run_c_test = b.addRunArtifact(c_test);
+    run_c_test.expectExitCode(0);
+    test_step.dependOn(&run_c_test.step);
+    test_core_step.dependOn(&run_c_test.step);
 }
