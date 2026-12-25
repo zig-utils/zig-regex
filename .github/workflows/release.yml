@@ -20,8 +20,9 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Publish to Pantry
-        uses: home-lang/pantry/packages/action@main
+        uses: pantry-pm/pantry/packages/action@bb70619f679b5458ea847b13adb2652ed045cb56
         with:
+          version: 0.11.236
           publish: zig
           install: 'false'
         env:

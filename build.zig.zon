@@ -1,6 +1,6 @@
 .{
     .name = .zig_regex,
-    .version = "0.5.3",
+    .version = "0.5.4",
     .dependencies = .{
         .bench = .{
             .url = "https://registry.pantry.dev/zig/packages/zig-bench/0.2.2/tarball",
@@ -10,7 +10,7 @@
         },
     },
     .fingerprint = 0x7bcf21ebd13269a2,
-    .minimum_zig_version = "0.17.0-dev.1857+3c46da14d",
+    .minimum_zig_version = "0.17.1",
     .paths = .{
         "build.zig",
         "build.zig.zon",
