@@ -2884,9 +2884,11 @@ pub const BacktrackEngine = struct {
             var saved: CaptureSnapshot = undefined;
             const caps = if (self.hasCapturingGroup(quant.child)) (saved.take(self) orelse return null) else null;
             defer if (caps != null) saved.release(self);
-            // Greedy: try to match first
+            // Greedy: try to match first. In ECMAScript an iteration past the
+            // minimum that matched empty does not count, so its captures go
+            // (RepeatMatcher, 22.2.2.3.1).
             if (self.matchNode(quant.child, pos)) |end| {
-                return end;
+                if (end != pos or !self.flags.ecmascript) return end;
             }
             if (caps) |c| @memcpy(self.captures, c);
             return pos; // Or match zero
@@ -3739,7 +3741,10 @@ pub const BacktrackEngine = struct {
         var saved: CaptureSnapshot = undefined;
         const caps = if (self.hasCapturingGroup(quant.child)) (saved.take(self) orelse return null) else null;
         defer if (caps != null) saved.release(self);
-        if (self.matchReverseNode(quant.child, pos)) |start| return start;
+        // As in `matchOptional`, an empty iteration does not count in ECMAScript.
+        if (self.matchReverseNode(quant.child, pos)) |start| {
+            if (start != pos or !self.flags.ecmascript) return start;
+        }
         if (caps) |c| @memcpy(self.captures, c);
         return pos;
     }

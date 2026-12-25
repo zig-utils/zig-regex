@@ -99,3 +99,20 @@ test "quantifier: {m,n} with character class" {
     try std.testing.expect(try regex.isMatch("abcde"));
     try std.testing.expect(!try regex.isMatch("abcdef"));
 }
+
+test "ecmascript: an optional group that matched empty is undefined" {
+    const allocator = std.testing.allocator;
+    // The lookahead and the lookbehind put both patterns on the backtracker,
+    // and the second one in its right-to-left matcher.
+    for ([_][]const u8{ "(\\p{Lu}*)?(?=b)", "(?<=(\\p{Lu}*)?)b" }) |pattern| {
+        var regex = try Regex.compileWithFlags(allocator, pattern, .{ .ecmascript = true, .unicode = true });
+        defer regex.deinit();
+        var empty = (try regex.find("b")) orelse return error.TestExpectedMatch;
+        defer empty.deinit(allocator);
+        try std.testing.expect(!empty.captures_present[0]);
+        var taken = (try regex.find("ÀB" ++ "b")) orelse return error.TestExpectedMatch;
+        defer taken.deinit(allocator);
+        try std.testing.expect(taken.captures_present[0]);
+        try std.testing.expectEqualStrings("ÀB", taken.captures[0]);
+    }
+}
