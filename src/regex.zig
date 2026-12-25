@@ -70,22 +70,18 @@ pub fn parseTree(allocator: std.mem.Allocator, pattern: []const u8, flags: commo
     // Byte mode has no code points, so the flags defined over them conflict.
     if (flags.bytes and (flags.unicode or flags.unicode_sets or flags.ecmascript))
         return RegexError.UnsupportedInBytesMode;
-    var p = try parser.Parser.initWithDiagnostic(allocator, pattern, diagnostic);
+    var lexer = if (diagnostic) |out| parser.Lexer.initWithDiagnostic(pattern, out) else parser.Lexer.init(pattern);
+    lexer.extended = flags.extended;
+    lexer.bytes = flags.bytes;
+    lexer.unicode_strict = flags.unicode or flags.unicode_sets;
+    lexer.identity_property = flags.ecmascript and !lexer.unicode_strict;
+    var p = try parser.Parser.initWithLexer(allocator, lexer);
+    p.extended = flags.extended;
     p.bytes = flags.bytes;
     p.unicode_sets = flags.unicode_sets;
     p.unicode = flags.unicode;
     p.case_insensitive = flags.case_insensitive;
     p.ecmascript = flags.ecmascript;
-    // The `x`, `u`, `v` and byte-mode flags affect lexing from the first
-    // token, so enable them on the lexer and re-lex the first token.
-    if (flags.extended or flags.unicode or flags.unicode_sets or flags.bytes) {
-        p.extended = flags.extended;
-        p.lexer.extended = flags.extended;
-        p.lexer.bytes = flags.bytes;
-        p.lexer.unicode_strict = flags.unicode or flags.unicode_sets;
-        p.lexer.reset();
-        p.current_token = try p.lexer.next();
-    }
     return p.parse();
 }
 
@@ -5455,6 +5451,36 @@ test "atomic positive assertion tails retain acorn captures and do not retry" {
             null;
         try expectLeftmostFirst(.{ .pattern = pattern, .case_insensitive = false, .input = c.input, .from = 0, .expected = if (want) |w| .{ .start = w.start, .end = w.end, .captures = w.captures } else null }, found);
         if (c.match) |groups| try std.testing.expectEqualStrings(groups[0].?, found.?.slice);
+    }
+}
+
+test "ECMAScript has property escapes only with u or v" {
+    const Case = struct { pattern: []const u8, input: []const u8, expected: ?[]const u8 };
+    const es: common.CompileFlags = .{ .ecmascript = true };
+    for ([_]Case{
+        .{ .pattern = "\\p{L}", .input = "xp{L}", .expected = "p{L}" },
+        .{ .pattern = "(?<w>\\p{L})", .input = "xp{L}", .expected = "p{L}" },
+        .{ .pattern = "(?<w>[$_\\p{L}][$\\p{L}\\p{N}_-]*)", .input = "foo_bar", .expected = "_" },
+        .{ .pattern = "[^\\p{L}]", .input = "p{L}x", .expected = "x" },
+        .{ .pattern = "\\P{Lu}x", .input = "P{Lu}x", .expected = "P{Lu}x" },
+        .{ .pattern = "\\p{2}", .input = "ppp", .expected = "pp" },
+        .{ .pattern = "\\p{Nope}", .input = "p{Nope}", .expected = "p{Nope}" },
+        .{ .pattern = "\\p{L", .input = "p{L", .expected = "p{L" },
+        .{ .pattern = "\\p{L}", .input = "ab", .expected = null },
+    }) |case| {
+        var re = try Regex.compileWithFlags(std.testing.allocator, case.pattern, es);
+        defer re.deinit();
+        var found = try re.find(case.input);
+        defer if (found) |*match| match.deinit(std.testing.allocator);
+        if (case.expected) |text| {
+            try std.testing.expectEqualStrings(text, found.?.slice);
+        } else try std.testing.expect(found == null);
+    }
+    for ([_]common.CompileFlags{ .{ .ecmascript = true, .unicode = true }, .{ .ecmascript = true, .unicode_sets = true }, .{} }) |flags| {
+        var re = try Regex.compileWithFlags(std.testing.allocator, "^\\p{L}+$", flags);
+        defer re.deinit();
+        try std.testing.expect(try re.isMatch("é"));
+        try std.testing.expect(!try re.isMatch("p{L}"));
     }
 }
 

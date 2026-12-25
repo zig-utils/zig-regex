@@ -92,6 +92,9 @@ pub const Lexer = struct {
     /// parser). When set (or in `u`/`v` mode) `\k` must be a `\k<name>` named
     /// backreference; otherwise a lone `\k` is the identity escape (Annex B).
     has_named_groups: bool = false,
+    /// ECMAScript without `u`/`v` has no property escapes: `\p{L}` is the
+    /// text "p{L}" (Annex B), whatever else the pattern holds.
+    identity_property: bool = false,
     /// Byte mode (`CompileFlags.bytes`): `\xHH` is one byte and code-point
     /// escapes are rejected.
     bytes: bool = false,
@@ -282,7 +285,7 @@ pub const Lexer = struct {
     /// `{...}` body, `\p` is an IdentityEscape of `p` (non-Unicode mode). An
     /// unknown / unsupported property name is a syntax error.
     fn parsePropertyEscape(self: *Lexer, negated: bool) !Token {
-        if (self.peek() != '{') {
+        if (self.identity_property or self.peek() != '{') {
             if (self.unicode_strict) return self.fail(RegexError.InvalidEscapeSequence, .invalid_property_expression);
             return self.makeToken(.literal, if (negated) 'P' else 'p');
         }
@@ -653,7 +656,14 @@ pub const Parser = struct {
     }
 
     pub fn initWithDiagnostic(allocator: std.mem.Allocator, pattern: []const u8, diagnostic: ?*?CompileErrorReason) !Parser {
-        var lexer = if (diagnostic) |out| Lexer.initWithDiagnostic(pattern, out) else Lexer.init(pattern);
+        return initWithLexer(allocator, if (diagnostic) |out| Lexer.initWithDiagnostic(pattern, out) else Lexer.init(pattern));
+    }
+
+    /// Starts from a lexer whose modes are already set, since they decide
+    /// what the first token is.
+    pub fn initWithLexer(allocator: std.mem.Allocator, configured: Lexer) !Parser {
+        var lexer = configured;
+        const pattern = lexer.input;
         lexer.has_named_groups = scanForNamedGroups(pattern);
         const first_token = try lexer.next();
         return .{
@@ -2513,7 +2523,7 @@ pub const Parser = struct {
                     return self.builtinClassItem(e);
                 },
                 'p', 'P' => {
-                    if (i.* + 2 < input.len and input[i.* + 2] == '{') return self.propertyClassItem(input, i);
+                    if (!self.lexer.identity_property and i.* + 2 < input.len and input[i.* + 2] == '{') return self.propertyClassItem(input, i);
                     if (unicode_strict) return self.fail(RegexError.InvalidEscapeSequence, .invalid_property_expression);
                     i.* += 2;
                     return .{ .range = .{ .lo = e, .hi = e } };
