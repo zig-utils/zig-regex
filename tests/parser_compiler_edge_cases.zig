@@ -1207,3 +1207,16 @@ test "regex: atomic groups" {
     try std.testing.expectError(error.UnsupportedByProgram, regex.Program.compile(allocator, "(?>a+)b", .{ .bytes = true }));
     try std.testing.expectError(RegexError.UnexpectedCharacter, Regex.compileWithFlags(allocator, "(?>a)", .{ .ecmascript = true }));
 }
+
+test "parser: an escaped hyphen in a class is not a range (#22)" {
+    const allocator = std.testing.allocator;
+    const flag_sets = [_]common.CompileFlags{ .{}, .{ .ecmascript = true }, .{ .unicode = true }, .{ .unicode_sets = true }, .{ .bytes = true } };
+    for (flag_sets) |flags| for ([_][]const u8{ "[a\\-c]", "[ac\\-]", "[\\-ac]" }) |pattern| {
+        var regex = try Regex.compileWithFlags(allocator, pattern, flags);
+        defer regex.deinit();
+        try std.testing.expect(try regex.isMatch("a"));
+        try std.testing.expect(try regex.isMatch("-"));
+        try std.testing.expect(try regex.isMatch("c"));
+        try std.testing.expect(!try regex.isMatch("b"));
+    };
+}
