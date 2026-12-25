@@ -1,6 +1,6 @@
 //! C API of the regex library, for C, C++, Python's ctypes and the like.
-//! `zig build lib` builds it as a static and a shared library; `src/zig_regex.h`
-//! declares and documents it.
+//! `zig build lib` builds it as a static and a shared library, `zig build wasm`
+//! as a WebAssembly module; `src/zig_regex.h` declares and documents it.
 //!
 //! ```c
 //! #include "zig_regex.h"
@@ -14,6 +14,7 @@
 //! ```
 
 const std = @import("std");
+const builtin = @import("builtin");
 const common = @import("common.zig");
 const Regex = @import("regex.zig").Regex;
 const Match = @import("regex.zig").Match;
@@ -36,7 +37,14 @@ pub const ZigRegexError = enum(c_int) {
     timeout = -7,
 };
 
-const c_allocator = std.heap.c_allocator;
+/// malloc where libc is linked, else what the target has: WebAssembly modules
+/// are built without libc.
+const c_allocator = if (builtin.link_libc)
+    std.heap.c_allocator
+else if (builtin.target.cpu.arch.isWasm())
+    std.heap.wasm_allocator
+else
+    std.heap.smp_allocator;
 
 fn asRegex(regex: *const ZigRegex) *const Regex {
     return @ptrCast(@alignCast(regex));
@@ -340,6 +348,23 @@ export fn zig_match_free(match: ?*ZigMatch) void {
         match_ptr.match.deinit(c_allocator);
         c_allocator.destroy(match_ptr);
     }
+}
+
+comptime {
+    // A WebAssembly host has no other way to get memory to pass strings in.
+    if (builtin.target.cpu.arch.isWasm()) {
+        @export(&wasmAlloc, .{ .name = "zig_regex_alloc" });
+        @export(&wasmDealloc, .{ .name = "zig_regex_dealloc" });
+    }
+}
+
+fn wasmAlloc(len: usize) callconv(.c) ?[*]u8 {
+    const memory = c_allocator.alloc(u8, len) catch return null;
+    return memory.ptr;
+}
+
+fn wasmDealloc(ptr: ?[*]u8, len: usize) callconv(.c) void {
+    if (ptr) |p| c_allocator.free(p[0..len]);
 }
 
 /// Get version string

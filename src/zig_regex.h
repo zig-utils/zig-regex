@@ -1,7 +1,8 @@
 /*
  * zig_regex.h: C API of zig-regex, https://github.com/zig-utils/zig-regex
  *
- * `zig build lib` installs this header with a static and a shared library.
+ * `zig build lib` installs this header with a static and a shared library,
+ * `zig build wasm` builds the same functions as a WebAssembly module.
  *
  * A compiled regex may be used by several threads at once, except while it is
  * freed or its step budget is set. Every offset is a byte offset. Input is
@@ -127,6 +128,12 @@ void zig_match_free(ZigMatch *match);
 
 /* The library's version, for example "1.2.3". */
 const char *zig_regex_version(void);
+
+#ifdef __wasm__
+/* WebAssembly only: memory for the host to pass strings in. */
+void *zig_regex_alloc(size_t len);
+void zig_regex_dealloc(void *ptr, size_t len);
+#endif
 
 #ifdef __cplusplus
 }

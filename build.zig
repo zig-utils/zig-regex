@@ -975,8 +975,8 @@ fn addBenchSuite(
     bench_step.dependOn(&run.step);
 }
 
-/// `zig build lib`: src/c_api.zig as a static and a shared library, with its
-/// header.
+/// `zig build lib` and `zig build wasm`: src/c_api.zig as a static and a shared
+/// library with its header, and as a WebAssembly module.
 fn addCApi(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -1019,4 +1019,18 @@ fn addCApi(
     run_c_test.expectExitCode(0);
     test_step.dependOn(&run_c_test.step);
     test_core_step.dependOn(&run_c_test.step);
+
+    const wasm = b.addExecutable(.{
+        .name = "zig_regex",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/c_api.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .freestanding }),
+            .optimize = .ReleaseSmall,
+        }),
+    });
+    wasm.root_module.addOptions("build_options", build_options);
+    wasm.entry = .disabled;
+    wasm.rdynamic = true;
+    const wasm_step = b.step("wasm", "Build the C API as a WebAssembly module");
+    wasm_step.dependOn(&b.addInstallArtifact(wasm, .{ .dest_dir = .{ .override = .lib } }).step);
 }
