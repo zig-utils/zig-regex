@@ -4608,6 +4608,9 @@ test "backtrack: pooled continuations propagate every allocation failure" {
     var p = try @import("parser.zig").Parser.init(std.testing.allocator, "^(a|aa)+?b$");
     var tree = try p.parse();
     defer tree.deinit();
+    // `init` keeps what it works out on the tree, so only the first engine
+    // allocates for that; every run below has to allocate the same.
+    try BacktrackEngine.analyze(std.testing.allocator, tree.root);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn run(allocator: std.mem.Allocator, root: *ast.Node, capture_count: usize) !void {
             var engine = try BacktrackEngine.init(allocator, root, capture_count, .{ .ecmascript = true });
