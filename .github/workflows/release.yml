@@ -4,6 +4,13 @@ on:
   push:
     tags:
       - 'v*'
+  # Creates the GitHub release of a tag whose push did not start a run, or
+  # brings the notes of an existing release up to date.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to create or update the GitHub release for
+        required: true
 
 permissions:
   contents: write
@@ -12,14 +19,29 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
+      # The notes come from the commits between the previous tag and this one,
+      # so the whole history and every tag have to be there.
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
-      - name: Create Release
-        uses: stacksjs/action-releaser@v1.2.9
+      # Before the registry publish, so a failure there cannot lose the release.
+      # logsmith.config.ts says how commits and authors are linked.
+      - name: Create GitHub release
+        uses: pantry-pm/pantry/packages/action@bb70619f679b5458ea847b13adb2652ed045cb56
+        with:
+          version: 0.11.236
+          install: 'false'
+          release: 'true'
+          release-tag: ${{ inputs.tag || github.ref_name }}
+          release-changelog: auto
+          release-files: none
+          release-attach-changelog: section
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Publish to Pantry
+        if: github.event_name == 'push'
         uses: pantry-pm/pantry/packages/action@bb70619f679b5458ea847b13adb2652ed045cb56
         with:
           version: 0.11.236
