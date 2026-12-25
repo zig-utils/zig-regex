@@ -45,6 +45,12 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // The version lives in build.zig.zon only; `regex.version`, the CLI and the
+    // C API read it from here.
+    const build_options = b.addOptions();
+    build_options.addOption([:0]const u8, "version", @import("build.zig.zon").version);
+    mod.addOptions("build_options", build_options);
+
     // Here we define an executable. An executable needs to have a root module
     // which needs to expose a `main` function. While we could add a main function
     // to the module defined above, it's sometimes preferable to split business
@@ -127,6 +133,7 @@ pub fn build(b: *std.Build) void {
             .link_libc = true,
         }),
     });
+    mod_tests.root_module.addOptions("build_options", build_options);
 
     // A run step that will run the test executable.
     const run_mod_tests = b.addRunArtifact(mod_tests);

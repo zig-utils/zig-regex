@@ -105,12 +105,8 @@ pub const reverse = @import("reverse.zig");
 pub const debug = @import("debug.zig");
 pub const profiling = @import("profiling.zig");
 
-// Version information
-pub const version = std.SemanticVersion{
-    .major = 0,
-    .minor = 5,
-    .patch = 2,
-};
+/// The version in build.zig.zon, handed over by build.zig.
+pub const version = std.SemanticVersion.parse(@import("build_options").version) catch unreachable;
 
 test {
     // Run all tests from imported modules

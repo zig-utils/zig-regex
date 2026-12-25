@@ -155,7 +155,7 @@ export fn zig_match_free(match: ?*ZigMatch) void {
 
 /// Get version string
 export fn zig_regex_version() [*:0]const u8 {
-    return "0.5.2";
+    return @import("build_options").version;
 }
 
 // Header file generator (for documentation)
@@ -230,6 +230,11 @@ test "C API header generation" {
     defer result.deinit(std.testing.allocator);
     try std.testing.expect(result.items.len > 0);
     try std.testing.expect(std.mem.indexOf(u8, result.items, "ZIG_REGEX_H") != null);
+}
+
+test "C API reports the package version" {
+    const reported = try std.SemanticVersion.parse(std.mem.span(zig_regex_version()));
+    try std.testing.expectEqual(std.math.Order.eq, reported.order(@import("root.zig").version));
 }
 
 test "C API null safety and owned null-terminated match text" {
