@@ -648,9 +648,11 @@ test "backtrack: exact budget succeeds and iterator initializes its own input" {
     try std.testing.expect((try iter.next(allocator)) == null);
 }
 
-test "backtrack: runtime budget fix retains critical compilation guards" {
+test "backtrack: critical patterns compile for ECMAScript only" {
     inline for (.{ "(a+)+\\1", "(a*)*\\1" }) |pattern| {
-        try std.testing.expectError(error.PatternTooComplex, Regex.compileWithFlags(std.testing.allocator, pattern, .{ .ecmascript = true }));
+        var re = try Regex.compileWithFlags(std.testing.allocator, pattern, .{ .ecmascript = true });
+        re.deinit();
+        try std.testing.expectError(error.PatternTooComplex, Regex.compile(std.testing.allocator, pattern));
     }
 }
 

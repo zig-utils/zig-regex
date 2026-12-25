@@ -305,14 +305,14 @@ pub const Regex = struct {
 
         // SECURITY: reject patterns whose analysis is critical (nested
         // quantifiers and the like); medium and high risk patterns are allowed
-        // and bounded by the backtracker's step counter. The danger is
-        // exponential backtracking, which only the backtracking engine can do:
-        // the Thompson engines (VM, lazy DFA, one-pass) run in time linear in the
-        // input whatever the pattern, and the compiler caps their size
-        // (`compiler.max_nfa_states`). So an ECMAScript pattern bound for them is
-        // not refused -- /(a*)*/ is valid JavaScript -- while other dialects keep
-        // refusing critical patterns on every engine.
-        if ((!flags.ecmascript and !span_only) or needs_backtracking) {
+        // and bounded by the backtracker's step counter. ECMAScript has no such
+        // refusal: every pattern its grammar allows is a valid RegExp, and the
+        // analysis also condemns harmless ones like /(?:\p{N}\p{M}*)+/u. There
+        // the Thompson engines (VM, lazy DFA, one-pass) run in time linear in
+        // the input whatever the pattern, the compiler caps their size
+        // (`compiler.max_nfa_states`), and a match that runs away on the
+        // backtracker ends in `error.Timeout`.
+        if (!flags.ecmascript and (!span_only or needs_backtracking)) {
             const pattern_analyzer = @import("pattern_analyzer.zig");
             try pattern_analyzer.analyzeAndValidate(allocator, tree.root, .high);
         }
@@ -5031,9 +5031,7 @@ test "ECMAScript patterns bound for linear engines are not refused as ReDoS risk
         defer m.deinit(allocator);
         try std.testing.expectEqualStrings("aab", m.slice);
     }
-    // A pattern the backtracker would run keeps the refusal, and so does
-    // every dialect other than ECMAScript.
-    try std.testing.expectError(RegexError.PatternTooComplex, Regex.compileWithFlags(allocator, "(a+)+\\1", .{ .ecmascript = true }));
+    // Every dialect other than ECMAScript keeps the refusal.
     try std.testing.expectError(RegexError.PatternTooComplex, Regex.compile(allocator, "(a*)*"));
     // Nested counted repeats expand past the NFA size cap. The cap is
     // ECMAScript-only, so other dialects still build the million states this
@@ -5232,7 +5230,6 @@ test "ECMAScript capture-free ordered dispatch preserves backtracking guards" {
         defer re.deinit();
         try std.testing.expectEqual(EngineType.backtracking, re.engine_type);
     }
-    try std.testing.expectError(RegexError.PatternTooComplex, Regex.compileWithFlags(allocator, "(a+)+\\1", .{ .ecmascript = true }));
     try std.testing.expectError(RegexError.PatternTooComplex, Regex.compile(allocator, "(a*)*"));
     try std.testing.expectError(RegexError.PatternTooComplex, Regex.compileWithFlags(allocator, "(?:a{1000}){1000}", .{ .ecmascript = true }));
 }
@@ -5414,8 +5411,10 @@ test "ECMAScript single-entry captures preserve actual Svelte ordered matches" {
 
 test "single-entry capture dispatch preserves backtracking and size guards" {
     const allocator = std.testing.allocator;
-    for ([_][]const u8{ "(a+)+\\1", "(?:a{1000}){1000}" }) |pattern|
-        try std.testing.expectError(RegexError.PatternTooComplex, Regex.compileWithFlags(allocator, pattern, .{ .ecmascript = true }));
+    try std.testing.expectError(RegexError.PatternTooComplex, Regex.compileWithFlags(allocator, "(?:a{1000}){1000}", .{ .ecmascript = true }));
+    var nested = try Regex.compileWithFlags(allocator, "(a+)+\\1", .{ .ecmascript = true });
+    defer nested.deinit();
+    try std.testing.expectEqual(EngineType.backtracking, nested.engine_type);
     var repeated = try Regex.compileWithFlags(allocator, "(?:(a)|b)*", .{ .ecmascript = true });
     defer repeated.deinit();
     try std.testing.expectEqual(EngineType.backtracking, repeated.engine_type);
@@ -5459,6 +5458,35 @@ test "atomic positive assertion tails retain acorn captures and do not retry" {
     }
 }
 
+test "ECMAScript never refuses a pattern as a backtracking risk" {
+    const allocator = std.testing.allocator;
+    const Case = struct { pattern: []const u8, unicode: bool = false, input: []const u8, match: ?[]const u8 };
+    for ([_]Case{
+        .{ .pattern = "(?:\\p{N}\\p{M}*)+|[\\p{L}\\p{M}]+", .unicode = true, .input = "-12ab", .match = "12" },
+        .{ .pattern = "(?:\\p{N}\\p{M}*)+", .unicode = true, .input = "ab", .match = null },
+        .{ .pattern = "(a+)+\\1", .input = "baaa", .match = "aaa" },
+        .{ .pattern = "(?:a+)*?b(?=c)", .input = "aabc", .match = "aab" },
+        .{ .pattern = "((?:\\w+\\s*)+)\\1", .input = "x abab", .match = "abab" },
+    }) |c| {
+        var re = try Regex.compileWithFlags(allocator, c.pattern, .{ .ecmascript = true, .unicode = c.unicode });
+        defer re.deinit();
+        var found = try re.find(c.input);
+        defer if (found) |*m| m.deinit(allocator);
+        if (c.match) |want| try std.testing.expectEqualStrings(want, found.?.slice) else try std.testing.expect(found == null);
+    }
+    // What the refusal guarded against ends at the step budget instead.
+    for ([_][]const u8{ "^(a+)+\\1$", "^(?:(a*)*b)?\\1$", "^(?=(((a+)+b)*))\\1c" }) |pattern| {
+        var re = try Regex.compileWithFlags(allocator, pattern, .{ .ecmascript = true });
+        defer re.deinit();
+        var found = re.find(&@as([40]u8, @splat('a')) ++ "!") catch |err| {
+            try std.testing.expectEqual(error.Timeout, err);
+            continue;
+        };
+        defer if (found) |*m| m.deinit(allocator);
+        try std.testing.expect(found == null);
+    }
+}
+
 test "atomic assertion classification retains dangerous bodies and forced sequels" {
     const allocator = std.testing.allocator;
     for ([_][]const u8{
@@ -5467,8 +5495,13 @@ test "atomic assertion classification retains dangerous bodies and forced sequel
         "(?!(?:a+)*)", // negative assertions are outside this rule
         "(?<=(a+)*)", // reverse matching is outside this rule
         "(?:x(?:(?=((?:a+)*))|y))*", // a quantified ancestor through alternation
-        "(a+)+\\1", // the existing critical backreference refusal
-    }) |pattern| try std.testing.expectError(RegexError.PatternTooComplex, Regex.compileWithFlags(allocator, pattern, .{ .ecmascript = true }));
+        "(a+)+\\1", // a critical body before a backreference
+    }) |pattern| {
+        // Outside the rule, so the backtracker runs them under its step budget.
+        var re = try Regex.compileWithFlags(allocator, pattern, .{ .ecmascript = true });
+        defer re.deinit();
+        try std.testing.expectEqual(EngineType.backtracking, re.engine_type);
+    }
 }
 
 test "atomic assertion tail execution retains the native search step limit" {
@@ -5759,8 +5792,11 @@ test "case invariant class sets retain nested operand and Unicode guards" {
     try std.testing.expect(!utf8_class.caseInvariant(&nested));
     one_case.negated = true;
     try std.testing.expect(!utf8_class.caseInvariant(&nested));
-    for ([_][]const u8{ "(a+)+\\1", "(?=(((a+)+b)*))\\1" }) |pattern|
-        try std.testing.expectError(RegexError.PatternTooComplex, Regex.compileWithFlags(std.testing.allocator, pattern, .{ .ecmascript = true, .case_insensitive = true }));
+    for ([_][]const u8{ "(a+)+\\1", "(?=(((a+)+b)*))\\1" }) |pattern| {
+        var re = try Regex.compileWithFlags(std.testing.allocator, pattern, .{ .ecmascript = true, .case_insensitive = true });
+        defer re.deinit();
+        try std.testing.expectEqual(EngineType.backtracking, re.engine_type);
+    }
 }
 
 test "backtracker repeats try every end of a loop body with choices" {
