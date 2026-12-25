@@ -993,6 +993,7 @@ pub const LazyDfa = struct {
     /// Longest match starting at `start` (identical boundaries to `vm.matchAt`),
     /// reporting where the scan stopped.
     pub fn longestMatchFrom(self: *LazyDfa, input: []const u8, start: usize) Error!Scan {
+        if (!common.isMatchStart(input, start, self.flags)) return .{ .end = null, .stop = start };
         self.maybeResetBeforeScan();
         const start_id = try self.getStart(self.startFlags(input, start));
         const shift = self.stride_shift;

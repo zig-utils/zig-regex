@@ -301,9 +301,8 @@ pub const BacktrackEngine = struct {
     ) ?BacktrackMatch {
         self.input = input;
 
-        const codepoint_search = self.flags.unicode or self.flags.unicode_sets or containsCodepointAtom(self.ast_root);
         if (start > input.len) return null;
-        var pos: usize = start;
+        var pos: usize = common.matchStartAtOrAfter(input, start, self.flags);
         self.step_count = 0;
         self.match_error = null;
         const use_memo = self.memoApplies();
@@ -340,11 +339,7 @@ pub const BacktrackEngine = struct {
                 if (anchored_start and pos > 0) return null;
             } else if (first_bytes) |fb| {
                 if (pos >= input.len) return null;
-                if (codepoint_search) {
-                    while (pos < input.len and !fb[input[pos]]) pos = nextCodepointStart(input, pos);
-                } else {
-                    while (pos < input.len and !fb[input[pos]]) pos += 1;
-                }
+                while (pos < input.len and !fb[input[pos]]) pos = common.nextMatchStart(input, pos, self.flags);
                 if (pos >= input.len) return null;
                 if (anchored_start and pos > 0) return null;
             }
@@ -388,7 +383,7 @@ pub const BacktrackEngine = struct {
             }
             if (anchored_start) break;
             if (pos == input.len) break;
-            pos = if (codepoint_search) nextCodepointStart(input, pos) else pos + 1;
+            pos = common.nextMatchStart(input, pos, self.flags);
         }
         return null;
     }
@@ -1071,28 +1066,6 @@ pub const BacktrackEngine = struct {
         const copy = retired.pop() orelse return allocator.dupe(CaptureGroup, captures);
         @memcpy(copy, captures);
         return copy;
-    }
-
-    fn containsCodepointAtom(node: *ast.Node) bool {
-        if (node.facts.known) return node.facts.codepoint_atom;
-        return switch (node.node_type) {
-            .unicode_property, .class_set => true,
-            .concat => containsCodepointAtom(node.data.concat.left) or containsCodepointAtom(node.data.concat.right),
-            .alternation => containsCodepointAtom(node.data.alternation.left) or containsCodepointAtom(node.data.alternation.right),
-            .star => containsCodepointAtom(node.data.star.child),
-            .plus => containsCodepointAtom(node.data.plus.child),
-            .optional => containsCodepointAtom(node.data.optional.child),
-            .repeat => containsCodepointAtom(node.data.repeat.child),
-            .group => containsCodepointAtom(node.data.group.child),
-            .lookahead => containsCodepointAtom(node.data.lookahead.child),
-            .lookbehind => containsCodepointAtom(node.data.lookbehind.child),
-            else => false,
-        };
-    }
-
-    fn nextCodepointStart(input: []const u8, pos: usize) usize {
-        const len = common.ecmaCodePointLen(input, pos) orelse return pos + 1;
-        return pos + len;
     }
 
     /// Reset all capture groups

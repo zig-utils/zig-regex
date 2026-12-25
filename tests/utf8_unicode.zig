@@ -1,5 +1,6 @@
 const std = @import("std");
-const Regex = @import("regex").Regex;
+const rx = @import("regex");
+const Regex = rx.Regex;
 
 // UTF-8 and Unicode Tests
 
@@ -294,4 +295,80 @@ test "UTF-8: one-pass capture plan matches whole code points, not bytes" {
         try std.testing.expectEqualStrings("ab", all[0].slice);
         try std.testing.expectEqualStrings("éb", all[1].slice);
     }
+}
+
+fn expectSpans(pattern: []const u8, flags: rx.common.CompileFlags, input: []const u8, expected: []const [2]usize) !void {
+    const allocator = std.testing.allocator;
+    var re = try Regex.compileWithFlags(allocator, pattern, flags);
+    defer re.deinit();
+
+    const matches = try re.findAll(allocator, input);
+    defer {
+        for (matches) |*m| m.deinit(allocator);
+        allocator.free(matches);
+    }
+    errdefer std.debug.print("pattern \"{s}\" on \"{s}\"\n", .{ pattern, input });
+    try std.testing.expectEqual(expected.len, matches.len);
+    for (expected, matches) |want, got| {
+        try std.testing.expectEqual(want[0], got.start);
+        try std.testing.expectEqual(want[1], got.end);
+    }
+    try std.testing.expectEqual(expected.len, try re.count(input));
+    try std.testing.expectEqual(expected.len > 0, try re.isMatch(input));
+
+    // Every start offset, the ones inside a character included, finds the
+    // next match that begins at or after it.
+    for (0..input.len + 1) |from| {
+        var found = try re.findFrom(input, from);
+        defer if (found) |*m| m.deinit(allocator);
+        const want: ?[2]usize = for (expected) |span| {
+            if (span[0] >= from) break span;
+        } else null;
+        if (found) |m| {
+            // A search that starts inside an earlier match may find a later
+            // part of it first, so only its start is constrained.
+            try std.testing.expect(m.start >= from);
+            if (want) |w| try std.testing.expect(m.start <= w[0]);
+        } else try std.testing.expectEqual(null, want);
+    }
+}
+
+test "a match never starts inside a character" {
+    const es: rx.common.CompileFlags = .{ .ecmascript = true };
+    // `\B` holds between any two non-word bytes, so it used to match between
+    // the bytes of a character.
+    for ([_]rx.common.CompileFlags{ .{}, es }) |flags| {
+        try expectSpans("\\B", flags, "a\u{e9}b", &.{});
+        try expectSpans("\\B", flags, "\u{e9}", &.{ .{ 0, 0 }, .{ 2, 2 } });
+        try expectSpans("\\B", flags, "\u{1F600}", &.{ .{ 0, 0 }, .{ 4, 4 } });
+        try expectSpans("(?:\\B){2}|x", flags, "ab\u{17f}", &.{ .{ 1, 1 }, .{ 4, 4 } });
+    }
+    // The backtracker used to take the tail bytes of a character `.` refuses.
+    try expectSpans(".{2}(b)*\\1??", es, "\u{2028}a", &.{});
+    try expectSpans("(?=(\\B))", es, "a\u{e9}b", &.{});
+    try expectSpans("[^b]{2}?(?!x)", es, "\u{e9}", &.{});
+}
+
+test "a stray continuation byte is still a match start" {
+    try expectSpans("(?:)", .{}, "a\x80\xffb", &.{ .{ 0, 0 }, .{ 1, 1 }, .{ 2, 2 }, .{ 3, 3 }, .{ 4, 4 } });
+    try expectSpans("b", .{}, "\x80\x80b", &.{.{ 2, 3 }});
+}
+
+test "a UTF-8 program never matches inside a character" {
+    const allocator = std.testing.allocator;
+    var program = try rx.Program.compile(allocator, "\\B", .{});
+    defer program.deinit(allocator);
+    var scratch = try rx.Scratch.init(allocator, &program);
+    defer scratch.deinit(allocator);
+
+    try std.testing.expect(!try program.isMatch(&scratch, "a\u{e9}b"));
+    try std.testing.expectEqual(@as(usize, 0), try program.count(&scratch, "a\u{e9}b"));
+    try std.testing.expectEqual(@as(usize, 2), try program.count(&scratch, "\u{e9}"));
+
+    // Byte mode has no characters: the position between the bytes counts.
+    var bytes = try rx.Program.compile(allocator, "\\B", .{ .bytes = true });
+    defer bytes.deinit(allocator);
+    var byte_scratch = try rx.Scratch.init(allocator, &bytes);
+    defer byte_scratch.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), try bytes.count(&byte_scratch, "a\xc3\xa9b"));
 }

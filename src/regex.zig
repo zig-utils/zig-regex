@@ -127,6 +127,11 @@ pub const Regex = struct {
     /// Pre-classified SIMD matcher for `opt_info.repeat_atom`, when present.
     repeat_matcher: ?RepeatMatcher = null,
 
+    /// A UTF-8 mode pattern with a `\B` that can match empty. `\B` holds
+    /// between the bytes of a character, where no match may start, and the
+    /// byte-at-a-time search DFA cannot tell; the VM answers these.
+    empty_non_boundary: bool = false,
+
     /// A few unanchored search DFAs that `isMatch` returns after a call and
     /// takes again on the next, so the states it built stay built. Without it
     /// every call determinises from scratch, which on a large alternation costs
@@ -423,6 +428,7 @@ pub const Regex = struct {
             };
             errdefer if (search_dfa_pool) |pool| allocator.destroy(pool);
 
+            const empty_non_boundary = !flags.bytes and canMatchEmpty(tree.root) and containsNonWordBoundary(tree.root);
             const effective_flags = if (scoped_modes) compiler.Compiler.scopedModesFlags(flags) else flags;
             const repeat_matcher: ?RepeatMatcher = if (opt_info.repeat_atom) |ra|
                 RepeatMatcher.init(repeatTable(ra, effective_flags.case_insensitive))
@@ -449,6 +455,7 @@ pub const Regex = struct {
                 .teddy = teddy_owned,
                 .aho_corasick = ac_owned,
                 .repeat_matcher = repeat_matcher,
+                .empty_non_boundary = empty_non_boundary,
             };
         }
     }
@@ -994,7 +1001,7 @@ pub const Regex = struct {
     /// which match is reported but never whether one exists, and existence is
     /// all the search DFA answers.
     fn searchDfaEligible(self: *const Regex) bool {
-        return self.engine_type == .thompson_nfa and !self.nfa.has_literal_assertions;
+        return self.engine_type == .thompson_nfa and !self.nfa.has_literal_assertions and !self.empty_non_boundary;
     }
 
     /// Whether the DFA loops have any candidate prefilter to apply. Under `i`,
@@ -1677,18 +1684,10 @@ pub const Regex = struct {
         return start > 0 and self.opt_info.anchored_start and !self.flags.multiline;
     }
 
-    fn nextCodepointStart(input: []const u8, pos: usize) usize {
-        if (pos >= input.len) return input.len + 1;
-        const len = common.ecmaCodePointLen(input, pos) orelse return pos + 1;
-        return pos + len;
-    }
-
     /// Advance past a zero-width match at `pos` without splitting multi-byte
     /// UTF-8 code points in UTF-8/Unicode mode.
     fn advanceEmpty(self: *const Regex, input: []const u8, pos: usize) usize {
-        if (pos >= input.len) return input.len + 1;
-        if (self.flags.bytes) return pos + 1;
-        return nextCodepointStart(input, pos);
+        return common.nextMatchStart(input, pos, self.flags);
     }
 
     // --- Prefilter hints (issue #10) -------------------------------------
@@ -1894,7 +1893,7 @@ pub const Regex = struct {
             while (p < input.len) {
                 const run = self.unicodeRepeatRunAt(input, ura.property, p, max);
                 if (run.count >= ura.min) return true;
-                p = if (run.end > p) run.end else nextCodepointStart(input, p);
+                p = if (run.end > p) run.end else self.advanceEmpty(input, p);
             }
             return false;
         };
@@ -2182,7 +2181,7 @@ pub const Regex = struct {
                 if (run.count >= ura.min) {
                     return Match{ .slice = input[p..run.end], .start = p, .end = run.end };
                 }
-                p = if (run.end > p) run.end else nextCodepointStart(input, p);
+                p = if (run.end > p) run.end else self.advanceEmpty(input, p);
             }
             return null;
         };
@@ -2320,7 +2319,7 @@ pub const Regex = struct {
 
     fn findFromInner(self: *const Regex, out_allocator: std.mem.Allocator, input: []const u8, start: usize, reuse_dfa: ?*dfa.LazyDfa, reuse_vm: ?*vm.VM) !?Match {
         if (start > input.len) return null;
-        const from = start;
+        const from = common.matchStartAtOrAfter(input, start, self.flags);
         if (self.requiredAbsent(input[from..])) return null;
         if (self.anchoredStartSkipped(from)) return null;
 
@@ -2384,7 +2383,7 @@ pub const Regex = struct {
                 if (run.count >= ura.min) {
                     return Match{ .slice = input[p..run.end], .start = p, .end = run.end };
                 }
-                p = if (run.end > p) run.end else nextCodepointStart(input, p);
+                p = if (run.end > p) run.end else self.advanceEmpty(input, p);
             }
             return null;
         };
@@ -2497,7 +2496,7 @@ pub const Regex = struct {
                 return null;
             },
             .backtracking => {
-                if (try self.findBacktracking(input, start)) |result| {
+                if (try self.findBacktracking(input, from)) |result| {
                     var mut_result = result;
                     defer mut_result.deinit(self.backtrack_engine.?.allocator);
                     return try buildBacktrackMatchWithAllocator(out_allocator, input, result);
@@ -2594,7 +2593,7 @@ pub const Regex = struct {
                 if (run.count >= ura.min) {
                     try matches.append(allocator, Match{ .slice = input[pos..run.end], .start = pos, .end = run.end });
                 }
-                pos = if (run.end > pos) run.end else nextCodepointStart(input, pos);
+                pos = if (run.end > pos) run.end else self.advanceEmpty(input, pos);
             }
             return matches.toOwnedSlice(allocator);
         };
@@ -3159,7 +3158,7 @@ pub const Regex = struct {
             while (pos < input.len) {
                 const run = self.unicodeRepeatRunAt(input, ura.property, pos, max);
                 if (run.count >= ura.min) n += 1;
-                pos = if (run.end > pos) run.end else nextCodepointStart(input, pos);
+                pos = if (run.end > pos) run.end else self.advanceEmpty(input, pos);
             }
             return n;
         };
@@ -3973,6 +3972,22 @@ fn unionByteSet(a: ByteSet, b: ByteSet) ByteSet {
 fn byteSetsOverlap(a: ByteSet, b: ByteSet) bool {
     for (a, b) |x, y| if (x and y) return true;
     return false;
+}
+
+/// Whether the pattern contains `\B` outside a lookaround. Flat spines are
+/// walked in place.
+fn containsNonWordBoundary(root: *ast.Node) bool {
+    var node = root;
+    while (true) switch (node.node_type) {
+        .anchor => return node.data.anchor == .non_word_boundary,
+        .concat, .alternation => {
+            const step = ast.spine(node);
+            if (containsNonWordBoundary(step.side)) return true;
+            node = step.next;
+        },
+        .star, .plus, .optional, .repeat, .group => node = ast.onlyChild(node).?,
+        else => return false,
+    };
 }
 
 fn canMatchEmpty(node: *ast.Node) bool {

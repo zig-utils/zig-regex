@@ -161,6 +161,48 @@ pub fn ecmaCodePointLen(input: []const u8, pos: usize) ?usize {
     return first.len;
 }
 
+/// Whether a match may start at `pos`. In UTF-8 mode a position inside a
+/// character's encoding is not one: `\B` between the two bytes of `é` is not a
+/// match, and `[^b]` does not take the tail of one. Under `/u` and `/v` the
+/// second half of a surrogate pair encoded as WTF-8 is not one either. A stray
+/// continuation byte that belongs to no character stands on its own. Always
+/// true in byte mode.
+pub fn isMatchStart(input: []const u8, pos: usize, flags: CompileFlags) bool {
+    if (flags.bytes or pos == 0 or pos >= input.len or input[pos] < 0x80) return true;
+    if (input[pos] & 0xC0 == 0x80) {
+        var lead = pos;
+        while (lead > 0 and pos - lead < 3) {
+            lead -= 1;
+            if (input[lead] & 0xC0 == 0x80) continue;
+            const dec = unicode.decodeUtf8Lenient(input[lead..]) orelse return true;
+            return lead + dec.len <= pos;
+        }
+        return true;
+    }
+    if (!flags.unicode and !flags.unicode_sets) return true;
+    if (input[pos] != 0xED or pos < 3) return true;
+    const low = unicode.decodeUtf8Lenient(input[pos..]) orelse return true;
+    const high = unicode.decodeUtf8Lenient(input[pos - 3 ..]) orelse return true;
+    return !(isLowSurrogate(low.codepoint) and isHighSurrogate(high.codepoint));
+}
+
+/// The first position at or after `pos` where a match may start.
+pub fn matchStartAtOrAfter(input: []const u8, pos: usize, flags: CompileFlags) usize {
+    var p = pos;
+    while (!isMatchStart(input, p, flags)) p += 1;
+    return p;
+}
+
+/// The next position after `pos` where a match may start, `input.len + 1` when
+/// `pos` is the end of the input.
+pub fn nextMatchStart(input: []const u8, pos: usize, flags: CompileFlags) usize {
+    if (pos >= input.len) return input.len + 1;
+    if (flags.bytes) return pos + 1;
+    if (flags.unicode or flags.unicode_sets) return pos + (ecmaCodePointLen(input, pos) orelse 1);
+    const dec = unicode.decodeUtf8Lenient(input[pos..]) orelse return pos + 1;
+    return pos + dec.len;
+}
+
 pub fn dotMatchLen(input: []const u8, pos: usize, flags: CompileFlags) ?usize {
     if (pos >= input.len) return null;
     // Byte mode: `.` is one byte, any byte but `\n` unless `dot_all`.

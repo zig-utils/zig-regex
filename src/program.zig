@@ -440,6 +440,10 @@ pub const Program = struct {
 
     /// Whether `pattern` matches anywhere in `input`.
     pub fn isMatch(self: *const Program, scratch: *Scratch, input: []const u8) MatchError!bool {
+        // `\B` holds between the bytes of a character, where the earliest end
+        // is no match (see `findFrom`).
+        if (self.flags & pf_bytes_mode == 0 and self.flags & pf_assert_word != 0 and self.first_bytes == null)
+            return (try self.find(scratch, input)) != null;
         try scratch.bind(self);
         scratch.steps = 0;
         if (scratch.dfa_cap == 0) return (try scratch.nfaFind(self, input, 0, true)) != null;
@@ -463,7 +467,19 @@ pub const Program = struct {
     pub fn findFrom(self: *const Program, scratch: *Scratch, input: []const u8, start: usize) MatchError!?Span {
         try scratch.bind(self);
         scratch.steps = 0;
-        if (start > input.len) return null;
+        const flags = self.positionFlags();
+        var from = common.matchStartAtOrAfter(input, start, flags);
+        while (from <= input.len) {
+            const m = (try self.searchFrom(scratch, input, from)) orelse return null;
+            // Only an empty match can sit inside a character of UTF-8 text:
+            // every other one begins with a whole character.
+            if (common.isMatchStart(input, m.start, flags)) return m;
+            from = common.matchStartAtOrAfter(input, m.start, flags);
+        }
+        return null;
+    }
+
+    fn searchFrom(self: *const Program, scratch: *Scratch, input: []const u8, start: usize) MatchError!?Span {
         if (scratch.dfa_cap == 0) return scratch.nfaFind(self, input, start, false);
         return scratch.dfaFind(self, input, start) catch |err| switch (err) {
             error.DfaFull => {
@@ -474,8 +490,14 @@ pub const Program = struct {
         };
     }
 
+    /// The compile flags that decide where a match may start.
+    fn positionFlags(self: *const Program) common.CompileFlags {
+        return .{ .bytes = self.flags & pf_bytes_mode != 0 };
+    }
+
     /// Successive non-overlapping matches, as `Regex.findAll` reports them:
-    /// after an empty match the next search starts one byte later.
+    /// after an empty match the next search starts one character later (one
+    /// byte in byte mode).
     pub fn iterator(self: *const Program, scratch: *Scratch, input: []const u8) Iterator {
         return .{ .program = self, .scratch = scratch, .input = input };
     }
@@ -515,7 +537,7 @@ pub const Program = struct {
                 self.done = true;
                 return null;
             };
-            self.pos = if (m.end > m.start) m.end else m.end + 1;
+            self.pos = if (m.end > m.start) m.end else common.nextMatchStart(self.input, m.end, self.program.positionFlags());
             return m;
         }
     };

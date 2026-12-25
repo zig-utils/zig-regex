@@ -249,6 +249,7 @@ pub const VM = struct {
 
     fn runLeftmostFirst(self: *VM, input: []const u8, start_pos: usize, anchored: bool) !?MatchResult {
         if (start_pos > input.len) return null;
+        if (anchored and !common.isMatchStart(input, start_pos, self.flags)) return null;
         var current_threads = self.cur_threads;
         var next_threads = self.nxt_threads;
         defer {
@@ -317,7 +318,7 @@ pub const VM = struct {
             }
             if (pos >= input.len) break;
             // Unanchored single-pass: seed a fresh start at pos + 1 until a match is found.
-            if (!anchored and best_end == null and !next_has_accept) {
+            if (!anchored and best_end == null and !next_has_accept and common.isMatchStart(input, pos + 1, self.flags)) {
                 var fresh = try self.newThread(self.nfa.start_state, pos + 1);
                 self.applyStateStartCaptures(&fresh, self.nfa.start_state, pos + 1);
                 _ = try self.addThreadInPriority(&next_threads, fresh, pos + 1, input, step_v.buf, step_v.gen);
@@ -452,6 +453,7 @@ pub const VM = struct {
 
     fn runLongest(self: *VM, input: []const u8, start_pos: usize, anchored: bool) !?MatchResult {
         if (start_pos > input.len) return null;
+        if (anchored and !common.isMatchStart(input, start_pos, self.flags)) return null;
         var current_threads = self.cur_threads;
         var next_threads = self.nxt_threads;
         defer {
@@ -527,7 +529,7 @@ pub const VM = struct {
                 }
             }
 
-            if (!anchored and best_end == null) {
+            if (!anchored and best_end == null and common.isMatchStart(input, pos + 1, self.flags)) {
                 if (step_v.buf[self.nfa.start_state] != step_v.gen) {
                     var fresh = try self.newThread(self.nfa.start_state, pos + 1);
                     self.applyStateStartCaptures(&fresh, self.nfa.start_state, pos + 1);
