@@ -890,6 +890,7 @@ fn addLiterals(
     const step = b.step("test-literals", "Run the multi-literal engine tests");
     step.dependOn(&run_unit_tests.step);
     step.dependOn(&run_diff_tests.step);
+    test_step.dependOn(&run_unit_tests.step);
     test_step.dependOn(&run_diff_tests.step);
     test_core_step.dependOn(&run_unit_tests.step);
     test_core_step.dependOn(&run_diff_tests.step);
