@@ -75,15 +75,15 @@ export fn zig_regex_free(regex: ?*ZigRegex) void {
 ///
 /// Returns 1 if matches, 0 if no match, negative ZigRegexError on error.
 export fn zig_regex_is_match(regex: ?*const ZigRegex, input: ?[*:0]const u8) c_int {
-    const r = regex orelse return @intFromEnum(ZigRegexError.null_pointer);
-    const inp = input orelse return @intFromEnum(ZigRegexError.null_pointer);
+    const r = regex orelse return @backingInt(ZigRegexError.null_pointer);
+    const inp = input orelse return @backingInt(ZigRegexError.null_pointer);
 
     const regex_ptr: *const Regex = @ptrCast(@alignCast(r));
     const input_slice = std.mem.span(inp);
 
     const result = regex_ptr.isMatch(input_slice) catch |err| return switch (err) {
-        error.OutOfMemory => @intFromEnum(ZigRegexError.out_of_memory),
-        else => @intFromEnum(ZigRegexError.compile_error),
+        error.OutOfMemory => @backingInt(ZigRegexError.out_of_memory),
+        else => @backingInt(ZigRegexError.compile_error),
     };
     return if (result) 1 else 0;
 }
@@ -234,11 +234,11 @@ test "C API header generation" {
 
 test "C API null safety and owned null-terminated match text" {
     try std.testing.expect(zig_regex_compile(null) == null);
-    try std.testing.expectEqual(@intFromEnum(ZigRegexError.null_pointer), zig_regex_is_match(null, "abc"));
+    try std.testing.expectEqual(@backingInt(ZigRegexError.null_pointer), zig_regex_is_match(null, "abc"));
 
     const re = zig_regex_compile("\\d+") orelse return error.TestExpectedMatch;
     defer zig_regex_free(re);
-    try std.testing.expectEqual(@intFromEnum(ZigRegexError.null_pointer), zig_regex_is_match(re, null));
+    try std.testing.expectEqual(@backingInt(ZigRegexError.null_pointer), zig_regex_is_match(re, null));
     try std.testing.expect(zig_regex_find(re, null) == null);
 
     // Match text must be null-terminated at the match boundary and survive input free.
