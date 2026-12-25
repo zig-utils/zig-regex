@@ -26,7 +26,7 @@ const std = @import("std");
 const Regex = @import("regex").Regex;
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -73,7 +73,7 @@ pub fn isValidEmail(allocator: std.mem.Allocator, email: []const u8) !bool {
 }
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -102,7 +102,7 @@ defer regex.deinit();
 const text = "Contact us at support@example.com or sales@example.org";
 const emails = try regex.findAll(allocator, text);
 defer {
-    for (emails) |_match| {
+    for (emails) |match| {
         var mut_match = match;
         mut_match.deinit(allocator);
     }
@@ -125,7 +125,7 @@ const std = @import("std");
 const Regex = @import("regex").Regex;
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -139,7 +139,7 @@ pub fn main() !void {
     const text = "Visit https://example.com or http://test.org for more info.";
     const urls = try regex.findAll(allocator, text);
     defer {
-        for (urls) |_match| {
+        for (urls) |match| {
             var mut_match = match;
             mut_match.deinit(allocator);
         }
@@ -163,7 +163,7 @@ const std = @import("std");
 const Regex = @import("regex").Regex;
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -196,7 +196,7 @@ defer regex.deinit();
 const text = "Call 555-123-4567 or 555-987-6543 for assistance.";
 const phones = try regex.findAll(allocator, text);
 defer {
-    for (phones) |_match| {
+    for (phones) |match| {
         var mut_match = match;
         mut_match.deinit(allocator);
     }
@@ -219,7 +219,7 @@ const std = @import("std");
 const Regex = @import("regex").Regex;
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -244,7 +244,7 @@ defer regex.deinit();
 const text = "Hello, world! This is a test.";
 const words = try regex.findAll(allocator, text);
 defer {
-    for (words) |_match| {
+    for (words) |match| {
         var mut_match = match;
         mut_match.deinit(allocator);
     }
@@ -267,7 +267,7 @@ const std = @import("std");
 const Regex = @import("regex").Regex;
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -294,7 +294,7 @@ defer regex.deinit();
 const config = "host=localhost port=8080 debug=true";
 const matches = try regex.findAll(allocator, config);
 defer {
-    for (matches) |_match| {
+    for (matches) |match| {
         var mut_match = match;
         mut_match.deinit(allocator);
     }
@@ -324,7 +324,7 @@ pub fn sanitizeInput(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
 }
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -360,7 +360,7 @@ const std = @import("std");
 const Regex = @import("regex").Regex;
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -410,7 +410,7 @@ const std = @import("std");
 const Regex = @import("regex").Regex;
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -481,7 +481,7 @@ pub fn isStrongPassword(allocator: std.mem.Allocator, password: []const u8) !boo
 }
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -510,7 +510,7 @@ defer regex.deinit();
 const tweet = "Loving #Zig programming! #opensource #systems";
 const hashtags = try regex.findAll(allocator, tweet);
 defer {
-    for (hashtags) |_match| {
+    for (hashtags) |match| {
         var mut_match = match;
         mut_match.deinit(allocator);
     }
@@ -568,7 +568,9 @@ defer regex.deinit();
 for (strings) |str| {
     _ = try regex.isMatch(str);
 }
+```
 
+```zig
 // Bad: Compiling in loop
 for (strings) |str| {
     var regex = try Regex.compile(allocator, "\\d+");

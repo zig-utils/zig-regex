@@ -25,11 +25,14 @@ The main regex type representing a compiled regular expression pattern.
 pub const Regex = struct {
     allocator: std.mem.Allocator,
     pattern: []const u8,
-    nfa: compiler.NFA,
     capture_count: usize,
     flags: common.CompileFlags,
+    // ... the engines, which are internal
 }
 ```
+
+A compiled `Regex` is immutable: any number of threads may search with it at
+once, as long as its allocator is thread-safe.
 
 ### `Match`
 
@@ -44,7 +47,12 @@ pub const Match = struct {
     /// End index in the input string (exclusive)
     end: usize,
     /// Captured groups (if any)
-    captures: []const []const u8,
+    captures: []const []const u8 = &.{},
+    /// Whether each group took part in the match, which tells a group that
+    /// matched the empty string from one that did not match
+    captures_present: []const bool = &.{},
+    /// The `[start, end]` byte offsets of each group
+    capture_spans: []const [2]usize = &.{},
 }
 ```
 
@@ -74,6 +82,7 @@ pub fn compile(allocator: std.mem.Allocator, pattern: []const u8) !Regex
 **Errors:**
 
 - `RegexError.InvalidPattern` - Syntax error in pattern
+- `RegexError.PatternTooComplex` - Pattern refused because it could backtrack catastrophically
 - `RegexError.UnexpectedCharacter` - Invalid character in pattern
 - `RegexError.UnexpectedEndOfPattern` - Pattern ended unexpectedly
 - `RegexError.InvalidEscapeSequence` - Invalid escape sequence
@@ -197,6 +206,63 @@ if (try regex.find("Price: $123")) |match| {
 }
 ```
 
+### `findFrom()`
+
+Find the first match at or after a byte offset. Unlike `find(input[start..])`,
+`^`, `\b` and lookbehind see the bytes before `start`.
+
+```zig
+pub fn findFrom(self: *const Regex, input: []const u8, start: usize) !?Match
+```
+
+### `iterator()`
+
+Visit the matches one at a time, without collecting them first.
+
+```zig
+pub fn iterator(self: *const Regex, input: []const u8) MatchIterator
+```
+
+**Example:**
+
+```zig
+var it = regex.iterator("Call 555-1234");
+while (try it.next(allocator)) |match| {
+    var mut_match = match;
+    defer mut_match.deinit(allocator);
+    std.debug.print("Found: {s}\n", .{match.slice});
+}
+```
+
+### `count()`
+
+Count the matches without materializing them.
+
+```zig
+pub fn count(self: *const Regex, input: []const u8) !usize
+```
+
+### `getNamedCapture()`
+
+The text a named group matched, or `null` when it took no part in the match.
+
+```zig
+pub fn getNamedCapture(self: *const Regex, match: *const Match, name: []const u8) ?[]const u8
+```
+
+**Example:**
+
+```zig
+var regex = try Regex.compile(allocator, "(?<year>\\d{4})-(?<month>\\d{2})");
+defer regex.deinit();
+
+if (try regex.find("2024-03")) |match| {
+    var mut_match = match;
+    defer mut_match.deinit(allocator);
+    std.debug.print("{s}\n", .{regex.getNamedCapture(&match, "year").?}); // "2024"
+}
+```
+
 ### `findAll()`
 
 Find all non-overlapping matches in the input string.
@@ -224,7 +290,7 @@ defer regex.deinit();
 
 const matches = try regex.findAll(allocator, "Call 555-1234 or 555-5678");
 defer {
-    for (matches) |_match| {
+    for (matches) |match| {
         var mut_match = match;
         mut_match.deinit(allocator);
     }
@@ -251,7 +317,7 @@ Replace the first match with a replacement string.
 
 ```zig
 pub fn replace(
-    self: _const Regex,
+    self: *const Regex,
     allocator: std.mem.Allocator,
     input: []const u8,
     replacement: []const u8
@@ -262,7 +328,8 @@ pub fn replace(
 
 - `allocator` - Allocator for the result string
 - `input` - The input string
-- `replacement` - The replacement string
+- `replacement` - The replacement string: `$1` or `${1}`, `${name}` or `$<name>`,
+  `$&` or `$0` (the match), `` $` `` and `$'` (the text before and after it), `$$` (a `$`)
 
 **Returns:** New string with first match replaced (caller owns, must free)
 
@@ -295,7 +362,8 @@ pub fn replaceAll(
 
 - `allocator` - Allocator for the result string
 - `input` - The input string
-- `replacement` - The replacement string
+- `replacement` - The replacement string: `$1` or `${1}`, `${name}` or `$<name>`,
+  `$&` or `$0` (the match), `` $` `` and `$'` (the text before and after it), `$$` (a `$`)
 
 **Returns:** New string with all matches replaced (caller owns, must free)
 
@@ -363,14 +431,22 @@ Flags that control regex compilation and matching behavior.
 ```zig
 pub const CompileFlags = packed struct {
     case_insensitive: bool = false,
-    multiline: bool = false,        // Not yet implemented
-    dot_all: bool = false,           // Not yet implemented
-    extended: bool = false,          // Not yet implemented
-    unicode: bool = false,           // Not yet implemented
-    // ...
+    multiline: bool = false,         // `^` and `$` match at line breaks
+    dot_all: bool = false,           // `.` matches a newline too
+    extended: bool = false,          // Ignore whitespace and `#` comments
+    unicode: bool = false,           // ECMAScript's `u` flag
+    unicode_sets: bool = false,      // ECMAScript's `v` flag
+    ecmascript: bool = false,        // ECMAScript syntax and semantics
     bytes: bool = false,             // Raw-byte patterns and input
 }
 ```
+
+#### `ecmascript`
+
+When `true`, patterns are parsed and matched as JavaScript's `RegExp` does:
+alternatives are tried in order instead of extending the match as far as
+possible, the captures of a repeated group are reset at each iteration, and
+PCRE extensions JavaScript lacks are refused.
 
 #### `bytes`
 
@@ -416,14 +492,23 @@ pub const RegexError = error{
     InvalidQuantifier,
     UnmatchedParenthesis,
     UnmatchedBracket,
-    EmptyPattern,
+    NestingTooDeep,
+    // ...
+
+    // Compilation errors
+    TooManyStates,
+    PatternTooComplex,
+    // ...
 
     // Runtime errors
-    CompilationFailed,
-    TooManyStates,
     OutOfMemory,
+    Timeout, // the backtracking engine ran out of steps, see `setStepBudget`
+    // ...
 };
 ```
+
+`Regex.compileWithFlagsDiagnostic` also reports a precise
+`CompileErrorReason`, such as `missing_character_class_terminator`.
 
 **Error Handling Example:**
 
@@ -458,7 +543,8 @@ const regex = Regex.compile(allocator, "[invalid") catch |err| {
 
 ### Quantifiers
 
-- `_` - Zero or more (greedy)
+- `*` - Zero or more (greedy)
+- `*?`, `+?`, `??`, `{n,m}?` - The same, as few times as possible (lazy)
 - `+` - One or more (greedy)
 - `?` - Zero or one (optional)
 - `{n}` - Exactly n times
@@ -478,7 +564,7 @@ const regex = Regex.compile(allocator, "[invalid") catch |err| {
 - `\D` - Match any non-digit
 - `\w` - Match word character [a-zA-Z0-9_]
 - `\W` - Match non-word character
-- `\s` - Match whitespace [ \t\n\r]
+- `\s` - Match whitespace, Unicode spaces included (ASCII only in byte mode)
 - `\S` - Match non-whitespace
 
 ### Anchors
@@ -491,12 +577,19 @@ const regex = Regex.compile(allocator, "[invalid") catch |err| {
 ### Groups
 
 - `(...)` - Capture group
+- `(?<name>...)`, `(?P<name>...)` - Named capture group
+- `(?:...)` - Group without a capture
+- `(?>...)` - Atomic group
+- `(?i:...)`, `(?i)` - Inline flags (`i`, `m`, `s`, `x`)
+- `(?=...)`, `(?!...)` - Lookahead
+- `(?<=...)`, `(?<!...)` - Lookbehind
+- `\1`, `\k<name>`, `(?P=name)` - Backreference
 
 ### Escaping
 
 - `\\` - Literal backslash
 - `\.` - Literal dot
-- `\_` - Literal asterisk
+- `\*` - Literal asterisk
 - `\+` - Literal plus
 - `\?` - Literal question mark
 - `\n` - Newline
@@ -531,10 +624,7 @@ if (try regex.find(input)) |match| {
 // Clean up arrays and their contents
 const matches = try regex.findAll(allocator, input);
 defer {
-    for (matches) |*match| {
-        var mut_match = match;
-        mut_match.deinit(allocator);
-    }
+    for (matches) |*match| match.deinit(allocator);
     allocator.free(matches);
 }
 ```
@@ -573,7 +663,7 @@ const std = @import("std");
 const Regex = @import("regex").Regex;
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -600,8 +690,3 @@ pub fn main() !void {
 }
 ```
 
----
-
-**Last Updated:** 2025-01-26
-**Version:** 0.1.0
-**Zig Version:** 0.15.1
