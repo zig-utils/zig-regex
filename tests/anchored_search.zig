@@ -152,6 +152,53 @@ test "death-skip soundness: trailing-dollar match starts inside a leading class 
     try std.testing.expectEqual(@as(usize, 1), try re.count("fn fn fn"));
 }
 
+/// The lines of `input` as grep counts them: a newline ends a line, so there
+/// is no empty last line after it.
+fn lineIterator(input: []const u8) std.mem.SplitIterator(u8, .scalar) {
+    var it = std.mem.splitScalar(u8, if (std.mem.endsWith(u8, input, "\n")) input[0 .. input.len - 1] else input, '\n');
+    if (input.len == 0) it.index = null;
+    return it;
+}
+
+test "a trailing newline does not add an empty matching line" {
+    const allocator = std.testing.allocator;
+    // One pattern for each per-line engine: the line DFA, its anchored form,
+    // the VM (a literal lookahead) and the backtracker.
+    for ([_][]const u8{ "a*", "^$|a", "(?=a)|", "(?!b)a*", "(a?)\\1" }) |pattern| {
+        errdefer std.debug.print("pattern {s}\n", .{pattern});
+        var re = try Regex.compile(allocator, pattern);
+        defer re.deinit();
+        try std.testing.expectEqual(@as(usize, 0), try re.countMatchingLines(""));
+        try std.testing.expectEqual(@as(usize, 1), try re.countMatchingLines("a"));
+        try std.testing.expectEqual(@as(usize, 1), try re.countMatchingLines("a\n"));
+        try std.testing.expectEqual(@as(usize, 1), try re.countMatchingLines("\n"));
+        try std.testing.expectEqual(@as(usize, 2), try re.countMatchingLines("a\n\n"));
+        try std.testing.expectEqual(@as(usize, 3), try re.countMatchingLines("a\n\na"));
+    }
+
+    // Blank lines at the seams between parallel chunks still count.
+    const blank = try allocator.alloc(u8, 3 << 20);
+    defer allocator.free(blank);
+    @memset(blank, '\n');
+    var re = try Regex.compile(allocator, "^$");
+    defer re.deinit();
+    try std.testing.expectEqual(blank.len, try re.countMatchingLinesParallel(blank));
+    try std.testing.expectEqual(blank.len, try re.countMatchingLines(blank));
+}
+
+test "a long line of failed boundary hits is scanned once" {
+    const allocator = std.testing.allocator;
+    const input = try allocator.alloc(u8, 2 << 20);
+    defer allocator.free(input);
+    for (input, 0..) |*b, i| b.* = "xfnx"[i % 4];
+    var re = try Regex.compile(allocator, "\\bfn\\b");
+    defer re.deinit();
+    // Quadratic before: half a million hits, each walking back to offset 0.
+    try std.testing.expectEqual(@as(usize, 0), try re.countMatchingLines(input));
+    @memcpy(input[input.len - 4 ..], " fn\n");
+    try std.testing.expectEqual(@as(usize, 1), try re.countMatchingLines(input));
+}
+
 test "countMatchingLines agrees with per-line reference" {
     const allocator = std.testing.allocator;
     // The whole-buffer literal fast path and the general per-line path must both
@@ -177,7 +224,7 @@ test "countMatchingLines agrees with per-line reference" {
         const got = try re.countMatchingLines(c.in);
 
         var expected: usize = 0;
-        var it = std.mem.splitScalar(u8, c.in, '\n');
+        var it = lineIterator(c.in);
         while (it.next()) |line| {
             if (try re.isMatch(line)) expected += 1;
         }
@@ -229,7 +276,7 @@ test "forMatchingLines yields the same lines countMatchingLines counts" {
 
         var expected: std.ArrayList([]const u8) = .empty;
         defer expected.deinit(allocator);
-        var it = std.mem.splitScalar(u8, c.in, '\n');
+        var it = lineIterator(c.in);
         while (it.next()) |line| {
             if (try re.isMatch(line)) try expected.append(allocator, line);
         }

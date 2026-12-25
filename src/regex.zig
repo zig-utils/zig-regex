@@ -2818,7 +2818,9 @@ pub const Regex = struct {
     /// matches — the print-path companion to `countMatchingLines`, sharing all
     /// of its fast paths (whole-buffer literal/required-literal prefilters and
     /// the single-pass line DFA). `[line_start, line_end)` excludes the trailing
-    /// newline. Lines are reported in order.
+    /// newline. Lines are reported in order. A newline ends a line, as in grep:
+    /// what follows the last one is a line only if it is not empty, so "a\n" has
+    /// one line and empty input has none.
     pub fn forMatchingLines(
         self: *const Regex,
         input: []const u8,
@@ -2844,9 +2846,16 @@ pub const Regex = struct {
             if (bl.literal.len > 0 and std.mem.indexOfScalar(u8, bl.literal, '\n') == null) {
                 const pf = LiteralPrefilter.init(bl.literal);
                 var pos: usize = 0;
+                // The line of the last hit. A line with many hits whose
+                // assertions fail keeps its bounds, so it is not walked again
+                // for each of them.
+                var ls: usize = 0;
+                var le: usize = 0;
                 while (pf.next(input, pos)) |i| {
-                    const le = std.mem.indexOfScalarPos(u8, input, i, '\n') orelse input.len;
-                    const ls = if (std.mem.lastIndexOfScalar(u8, input[0..i], '\n')) |nl| nl + 1 else 0;
+                    if (i >= le) {
+                        ls = if (std.mem.lastIndexOfScalar(u8, input[le..i], '\n')) |nl| le + nl + 1 else ls;
+                        le = std.mem.indexOfScalarPos(u8, input, i, '\n') orelse input.len;
+                    }
                     const line = input[ls..le];
                     const rel = i - ls;
                     if (self.anchorsHold(bl.pre[0..bl.pre_len], line, rel) and
@@ -3003,7 +3012,7 @@ pub const Regex = struct {
             var engine = try self.backtrack_engine.?.forSearch();
             defer engine.deinit();
             var ls: usize = resume_from;
-            while (ls <= input.len) {
+            while (ls < input.len) {
                 const le = std.mem.indexOfScalarPos(u8, input, ls, '\n') orelse input.len;
                 if (try self.searchWith(&engine, input[ls..le], 0)) |res| {
                     var hit = res;
@@ -3018,7 +3027,7 @@ pub const Regex = struct {
         var m = self.matcher();
         defer m.deinit();
         var ls: usize = resume_from;
-        while (ls <= input.len) {
+        while (ls < input.len) {
             const le = std.mem.indexOfScalarPos(u8, input, ls, '\n') orelse input.len;
             if (try m.isMatch(input[ls..le])) try emit(ctx, ls, le);
             if (le == input.len) break;
@@ -3028,8 +3037,7 @@ pub const Regex = struct {
 
     /// `countMatchingLines` parallelized across CPU cores. Splits the buffer at
     /// newline boundaries into one chunk per worker (each chunk is whole lines,
-    /// so per-line semantics hold and the separating newline is consumed between
-    /// chunks — no double counting), runs the single-threaded path per chunk on a
+    /// its last newline included, so per-line semantics hold), runs the single-threaded path per chunk on a
     /// thread-local DFA (the `Regex` is read only), and sums. Falls back to serial
     /// for small inputs, a single core, or any spawn/worker error.
     ///
@@ -3078,7 +3086,7 @@ pub const Regex = struct {
         var threads: [MAX_WORKERS]?std.Thread = undefined;
         for (&threads) |*thread| thread.* = null;
         var i: usize = 0;
-        while (i < workers) : (i += 1) ctxs[i] = .{ .re = self, .chunk = input[starts[i]..ends[i]] };
+        while (i < workers) : (i += 1) ctxs[i] = .{ .re = self, .chunk = input[starts[i]..@min(ends[i] + 1, input.len)] };
         i = 1;
         while (i < workers) : (i += 1) threads[i] = std.Thread.spawn(.{}, Worker.run, .{&ctxs[i]}) catch null;
         Worker.run(&ctxs[0]);

@@ -1312,7 +1312,7 @@ pub const LazyDfa = struct {
         var start_row = start_s << self.stride_shift;
         var start_accepts = self.acc_state.items[start_s];
         var ls: usize = 0;
-        while (true) {
+        while (ls < input.len) {
             const le = std.mem.indexOfScalarPos(u8, input, ls, '\n') orelse input.len;
             const matched = self.lineMatchesUnanchored(input, ls, le, start_row, start_accepts) catch |e| switch (e) {
                 error.DfaOverflow => blk: {
@@ -1401,7 +1401,7 @@ pub const LazyDfa = struct {
         };
         var start_row: usize = @as(usize, @intCast(start_s)) << self.stride_shift;
         var ls: usize = 0;
-        while (true) {
+        while (ls < input.len) {
             const le = std.mem.indexOfScalarPos(u8, input, ls, '\n') orelse input.len;
             const matched = self.lineMatchesAnchored(input, ls, le, start_row) catch |e| switch (e) {
                 error.DfaOverflow => blk: {
