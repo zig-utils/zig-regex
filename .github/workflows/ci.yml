@@ -30,6 +30,26 @@ jobs:
       - name: Test
         run: zig build test
 
+  bindings:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.17.1'
+
+      - name: C libraries
+        run: |
+          zig build lib
+          cc -std=c99 -Izig-out/include tests/c_api.c zig-out/lib/libzig_regex.a -lm -o c_api_test
+          ./c_api_test
+
+      - name: WebAssembly module
+        run: |
+          zig build wasm
+          node examples/wasm/node.mjs
+
   build:
     runs-on: ubuntu-latest
     strategy:
