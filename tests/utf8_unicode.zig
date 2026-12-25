@@ -372,3 +372,24 @@ test "a UTF-8 program never matches inside a character" {
     defer byte_scratch.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), try bytes.count(&byte_scratch, "a\xc3\xa9b"));
 }
+
+test "utf8: a class holding a negated shorthand matches whole characters" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { pattern: []const u8, input: []const u8, start: usize, end: usize }{
+        .{ .pattern = "[\\D]", .input = "ß", .start = 0, .end = 2 },
+        .{ .pattern = "[\\W]", .input = "aß", .start = 1, .end = 3 },
+        .{ .pattern = "[\\W_]", .input = "a€", .start = 1, .end = 4 },
+        .{ .pattern = "[\\D5]", .input = "1😀", .start = 1, .end = 5 },
+        .{ .pattern = "[\\w\\W]", .input = "é", .start = 0, .end = 2 },
+        // Without the characters outside ASCII the complement is empty here.
+        .{ .pattern = "[^\\W]", .input = "éa", .start = 2, .end = 3 },
+    };
+    for ([_]bool{ false, true }) |ecmascript| for (cases) |case| {
+        var regex = try Regex.compileWithFlags(allocator, case.pattern, .{ .ecmascript = ecmascript });
+        defer regex.deinit();
+        var match = (try regex.find(case.input)) orelse return error.TestExpectedMatch;
+        defer match.deinit(allocator);
+        try std.testing.expectEqual(case.start, match.start);
+        try std.testing.expectEqual(case.end, match.end);
+    };
+}

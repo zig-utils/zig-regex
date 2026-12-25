@@ -2625,6 +2625,9 @@ pub const Parser = struct {
             if (input[i] == '\\' and i + 1 < input.len) {
                 const e = input[i + 1];
                 if (e == 's' or e == 'S') return true;
+                // A negated shorthand holds every character outside ASCII,
+                // which a byte set would take one byte at a time.
+                if (e == 'D' or e == 'W') return true;
                 if (e == 'u' or e == 'x') return true;
                 i += 1;
             }
