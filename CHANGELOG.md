@@ -1,5 +1,54 @@
 # Changelog
 
+## v0.5.5 (2026-12-25)
+
+[Compare changes](https://github.com/zig-utils/zig-regex/compare/v0.5.4...v0.5.5)
+
+### Features
+
+- **wasm**: build the C API as a WebAssembly module ([`f0665b1`](https://github.com/zig-utils/zig-regex/commit/f0665b1cd62f8fc8f369d403448f5f58bf7abb18)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **c-api**: add flags, sized input, captures, count and replace ([`83b7902`](https://github.com/zig-utils/zig-regex/commit/83b790251f2b7627768328d4fffcf7aa241b016b)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **cli**: add -s and -x, combined short options and an error status ([`8d07baf`](https://github.com/zig-utils/zig-regex/commit/8d07bafd2eeb4ea7f33e59fcafe3f5e9d7be07ec)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+
+### Bug Fixes
+
+- **parser**: read \p{…} as plain text in ECMAScript without u or v ([`6c5b100`](https://github.com/zig-utils/zig-regex/commit/6c5b10075a3b1f2a97e59c43390260be28e34ec7)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **regex**: compile every valid ECMAScript pattern ([`9afd1af`](https://github.com/zig-utils/zig-regex/commit/9afd1af01eb2d8f93382d642ca53472d0bbb047a)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- report the version of build.zig.zon ([`ba77a88`](https://github.com/zig-utils/zig-regex/commit/ba77a88dcf498beee0b72ce3d3de04c515b2b330)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **backtrack**: leave an optional group that matched empty undefined ([`f3bdd10`](https://github.com/zig-utils/zig-regex/commit/f3bdd1000af382f0b569930368a95704e887583c)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **parser**: match whole characters in classes holding \D or \W ([`8fb4ddb`](https://github.com/zig-utils/zig-regex/commit/8fb4ddb07d035deac515adeedfe248513d2997bb)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **regex**: do not report an empty line after a trailing newline ([`3e995c6`](https://github.com/zig-utils/zig-regex/commit/3e995c6d255aa6a18b9339a4c42b369f58d61607)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **regex**: never start a match inside a UTF-8 character ([`c4fab79`](https://github.com/zig-utils/zig-regex/commit/c4fab798e0941675993f7b77ac309c7ab7d2cfcf)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+
+### Documentation
+
+- replace the invented C, WASM, lint and profiling APIs ([`fb731aa`](https://github.com/zig-utils/zig-regex/commit/fb731aa03c1e02259848d343628abaf0e8a114e1)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **api**: describe the current API ([`fa259be`](https://github.com/zig-utils/zig-regex/commit/fa259be557f59cb9adfd2d665bd5b6c3556c031b)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **readme**: install from a tag and fix the dot-all flag (#19) ([`786db9b`](https://github.com/zig-utils/zig-regex/commit/786db9b3797d744039f8eb6fcf833a17eef82626)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+
+### Tests
+
+- **c-api**: time out on a pattern the compiler accepts ([`5784f76`](https://github.com/zig-utils/zig-regex/commit/5784f769f0b200be3c60601c2123f830835e40ec)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **parser**: cover an escaped hyphen in a class (#22) ([`aa999f9`](https://github.com/zig-utils/zig-regex/commit/aa999f95f3f362ab7c510e84dc50e5978f79e045)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **backtrack**: analyze the tree before counting allocations ([`794ee42`](https://github.com/zig-utils/zig-regex/commit/794ee42fcac1d96e5e2432bfcacf838420c057bc)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+
+### Build & CI
+
+- **release**: take the release notes from pantry's changelog ([`360e479`](https://github.com/zig-utils/zig-regex/commit/360e47908d7d7e11ae83317bb267868ccff9c47a)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **release**: allow a dry run ([`0bde200`](https://github.com/zig-utils/zig-regex/commit/0bde200ec3495c94d587f0dec1dc239f6935a559)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- build the C libraries and run the WebAssembly example ([`f8556ac`](https://github.com/zig-utils/zig-regex/commit/f8556ac4498c238d46f5d1dac08144d3b284def6)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- run the literal engines' unit tests in the test step ([`9588ec3`](https://github.com/zig-utils/zig-regex/commit/9588ec317850a579538e86588ac13376d31d1e0d)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- check formatting and allow manual runs ([`e87b2c8`](https://github.com/zig-utils/zig-regex/commit/e87b2c87cc9b81e6d677b3b14ba2d33286d1f9cf)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **release**: create the GitHub release with the pantry action ([`6eb06b9`](https://github.com/zig-utils/zig-regex/commit/6eb06b9bc21ea2950d9319759a3262c3dff2d010)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+
+### Chores
+
+- apply zig fmt ([`c618b90`](https://github.com/zig-utils/zig-regex/commit/c618b907d1c4e935769d101b763aa0c8c3992c78)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+
+### Contributors
+
+- [@chrisbbreuer](https://github.com/chrisbbreuer)
+
 ## v0.5.3 - 2026-12-06
 
 - perf(regex,vm): keep byte-mode single-entry captures with inline modifiers on linear Thompson PikeVM (40dbe3a)
