@@ -11,6 +11,10 @@ on:
       tag:
         description: Existing tag to create or update the GitHub release for
         required: true
+      dry-run:
+        description: Write the notes but change nothing on GitHub
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -37,6 +41,7 @@ jobs:
           release-changelog: auto
           release-files: none
           release-attach-changelog: section
+          release-dry-run: ${{ inputs.dry-run || false }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
