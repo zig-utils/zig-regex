@@ -12,7 +12,7 @@ on:
         description: Existing tag to create or update the GitHub release for
         required: true
       dry-run:
-        description: Write the notes but change nothing on GitHub
+        description: Read the notes but change nothing on GitHub
         type: boolean
         default: false
 
@@ -23,22 +23,28 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      # The notes come from the commits between the previous tag and this one,
-      # so the whole history and every tag have to be there.
       - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
+
+      # The notes are the section `pantry release` wrote. A tag made by hand has
+      # none, and would get an empty release.
+      - name: Check the changelog
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          grep -qF "## $TAG " CHANGELOG.md || {
+            echo "::error::CHANGELOG.md has no section for $TAG. Release with 'pantry run release'."
+            exit 1
+          }
 
       # Before the registry publish, so a failure there cannot lose the release.
-      # logsmith.config.ts says how commits and authors are linked.
       - name: Create GitHub release
-        uses: pantry-pm/pantry/packages/action@bb70619f679b5458ea847b13adb2652ed045cb56
+        uses: pantry-pm/pantry/packages/action@ef9d492ee366febb53b100ae6b69af84a805c7a0
         with:
-          version: 0.11.236
+          version: 0.11.239
           install: 'false'
           release: 'true'
           release-tag: ${{ inputs.tag || github.ref_name }}
-          release-changelog: auto
+          release-changelog: CHANGELOG.md
           release-files: none
           release-attach-changelog: section
           release-dry-run: ${{ inputs.dry-run || false }}
@@ -47,9 +53,9 @@ jobs:
 
       - name: Publish to Pantry
         if: github.event_name == 'push'
-        uses: pantry-pm/pantry/packages/action@bb70619f679b5458ea847b13adb2652ed045cb56
+        uses: pantry-pm/pantry/packages/action@ef9d492ee366febb53b100ae6b69af84a805c7a0
         with:
-          version: 0.11.236
+          version: 0.11.239
           publish: zig
           install: 'false'
         env:
