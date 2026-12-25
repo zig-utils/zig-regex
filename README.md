@@ -4,7 +4,7 @@
 
 **A modern, high-performance regular expression library for Zig**
 
-[![Zig](https://img.shields.io/badge/Zig-0.17.0--dev.1857+-orange.svg)](https://ziglang.org)
+[![Zig](https://img.shields.io/badge/Zig-0.17.1+-orange.svg)](https://ziglang.org)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 [Features](#features) - [Installation](#installation) - [Quick Start](#quick-start) - [CLI](#cli) - [Documentation](#documentation)
@@ -39,7 +39,7 @@ zig-regex is a regular expression engine for Zig featuring Thompson NFA construc
 | **Backreferences** | `\1`, `\2`, `\k<name>`, `(?P=name)` | Stable |
 | **Case-insensitive** | `compileWithFlags(..., .{.case_insensitive = true})` | Stable |
 | **Multiline** | `compileWithFlags(..., .{.multiline = true})` | Stable |
-| **Dot-all** | `compileWithFlags(..., .{.dot_matches_newline = true})` | Stable |
+| **Dot-all** | `compileWithFlags(..., .{.dot_all = true})` | Stable |
 | **Escaping** | `\\`, `\.`, `\n`, `\t`, `\r` | Stable |
 
 ### Advanced Features
@@ -64,16 +64,14 @@ zig-regex is a regular expression engine for Zig featuring Thompson NFA construc
 
 ### Using Zig Package Manager
 
-Add to your `build.zig.zon`:
+Fetch a [release](https://github.com/zig-utils/zig-regex/releases) by its tag:
 
-```zig
-.dependencies = .{
-    .regex = .{
-        .url = "https://github.com/zig-utils/zig-regex/archive/main.tar.gz",
-        .hash = "...", // zig will provide this
-    },
-},
+```bash
+zig fetch --save=regex git+https://github.com/zig-utils/zig-regex#v0.5.4
 ```
+
+This writes the URL and its hash to your `build.zig.zon`. Do not depend on the
+archive of a branch: its contents, and so its hash, change with every commit.
 
 Then in `build.zig`:
 
@@ -103,7 +101,7 @@ const std = @import("std");
 const Regex = @import("regex").Regex;
 
 pub fn main() !void {
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer _ = gpa.deinit();
     const allocator = gpa.allocator();
 
@@ -145,6 +143,20 @@ defer regex.deinit();
 const result = try regex.replace(allocator, "email: user@host ok", "[$0]");
 defer allocator.free(result);
 // result: "email: [user@host] ok"
+```
+
+### Iterate Over Matches
+
+```zig
+var regex = try Regex.compile(allocator, "\\d+");
+defer regex.deinit();
+
+var it = regex.iterator("a1b23c456");
+while (try it.next(allocator)) |match| {
+    var mut_match = match;
+    defer mut_match.deinit(allocator);
+    std.debug.print("{s} at {d}\n", .{ match.slice, match.start });
+}
 ```
 
 ### Capture Groups
@@ -468,12 +480,23 @@ regex -r '[$0]' '\d+' 'hello 123 world'
 # Case-insensitive
 regex -i 'hello' 'HELLO world'
 
+# Combine short options: every match, ignoring case, `.` matching newlines
+regex -gis 'a.b' 'a
+b A-B'
+
 # Read from stdin
 echo "hello 123 world" | regex '\d+'
+
+# Print, or count, the lines that match
+regex -L 'error' < app.log
+regex -c 'error' < app.log
 
 # Version
 regex -v
 ```
+
+The exit status is 0 when something matched, 1 when nothing did and 2 on an
+error, as with grep.
 
 ## Building
 
@@ -482,6 +505,8 @@ zig build           # Build library and CLI
 zig build test      # Run all tests
 zig build run       # Run CLI
 zig build example   # Run basic example
+zig build lib       # Build the C libraries and their header
+zig build wasm      # Build the WebAssembly module
 zig build bench     # Run benchmarks
 ```
 
@@ -491,11 +516,12 @@ zig build bench     # Run benchmarks
 - [Advanced Features Guide](docs/ADVANCED_FEATURES.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Examples](docs/EXAMPLES.md)
+- [WebAssembly](docs/WASM.md)
 - [Performance Guide](docs/BENCHMARKS.md)
 
 ## Requirements
 
-- Zig 0.17.0-dev.1857 or later
+- Zig 0.17.1 or later
 - No external dependencies
 
 ## Contributing
