@@ -1251,6 +1251,26 @@ test "regression: unicode set difference keeps string literals distinct from cha
     try std.testing.expect(!try regex.isMatch("4"));
 }
 
+test "regression: unicode set operators reject range operands" {
+    const allocator = std.testing.allocator;
+    const flags = @import("regex").common.CompileFlags{ .unicode_sets = true };
+
+    // ECMA-262 22.2.1: ClassIntersection/ClassSubtraction operands are
+    // ClassSetOperands, never a ClassSetRange (which only a ClassUnion holds).
+    for ([_][]const u8{ "[a-z--b]", "[a--b-c]", "[a-a--b]", "[a&&b-c]", "[a-z&&a]" }) |pattern|
+        try std.testing.expectError(error.InvalidCharacterClass, Regex.compileWithFlags(allocator, pattern, flags));
+
+    // Ranges stay valid inside a nested class operand and in a plain union.
+    for ([_][]const u8{ "[[a-z]--b]", "[a--[b-c]]", "[a-z]", "[a--b--c]", "[\\d--1]" }) |pattern| {
+        var regex = try Regex.compileWithFlags(allocator, pattern, flags);
+        regex.deinit();
+    }
+    var nested = try Regex.compileWithFlags(allocator, "^[[a-z]--[aeiou]]+$", flags);
+    defer nested.deinit();
+    try std.testing.expect(try nested.isMatch("bcd"));
+    try std.testing.expect(!try nested.isMatch("bad"));
+}
+
 test "regression: unicode string properties work as atom escapes" {
     const allocator = std.testing.allocator;
     const flags = @import("regex").common.CompileFlags{ .unicode_sets = true };

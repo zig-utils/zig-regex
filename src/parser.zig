@@ -2388,7 +2388,10 @@ pub const Parser = struct {
         return itemsMayContainString(set.items, set.op);
     }
 
-    fn parseSetOperand(self: *Parser, input: []const u8, i: *usize) RegexError!ast.Node.ClassItem {
+    /// One ClassSetOperand, or in a ClassUnion a ClassSetRange; `was_range`
+    /// reports which, because a range written `a-a` is still a range.
+    fn parseSetOperand(self: *Parser, input: []const u8, i: *usize, was_range: *bool) RegexError!ast.Node.ClassItem {
+        was_range.* = false;
         if (i.* >= input.len) return self.fail(RegexError.InvalidCharacterClass, .missing_character_class_terminator);
         const c = input[i.*];
         if (c == '[') {
@@ -2431,6 +2434,7 @@ pub const Parser = struct {
                 return RegexError.UnexpectedCharacter;
             const hi = (try readClassCp(input, i, true, true)) orelse return RegexError.InvalidCharacterClass;
             if (hi < lo) return RegexError.InvalidCharacterClass;
+            was_range.* = true;
             return .{ .range = .{ .lo = lo, .hi = hi } };
         }
         return .{ .range = .{ .lo = lo, .hi = lo } };
@@ -2451,7 +2455,8 @@ pub const Parser = struct {
         if (i.* < input.len and input[i.*] == ']') {
             return self.finishClassSet(&items, .union_, negated);
         }
-        const first = try self.parseSetOperand(input, i);
+        var first_was_range = false;
+        const first = try self.parseSetOperand(input, i, &first_was_range);
         try self.appendOwnedClassItem(&items, first);
 
         // Determine the operator from what follows the first operand.
@@ -2461,15 +2466,22 @@ pub const Parser = struct {
             op = .difference;
         }
 
+        var was_range = false;
         if (op == .union_) {
             while (i.* < input.len and input[i.*] != ']') {
-                try self.appendOwnedClassItem(&items, try self.parseSetOperand(input, i));
+                try self.appendOwnedClassItem(&items, try self.parseSetOperand(input, i, &was_range));
             }
         } else {
+            // ClassIntersection and ClassSubtraction take ClassSetOperands:
+            // a nested class, a \q{...} disjunction or a single character.
+            // A ClassSetRange belongs only to a ClassUnion (ECMA-262
+            // 22.2.1), so /[a-z--b]/v and /[a--b-c]/v are SyntaxErrors.
+            if (first_was_range) return RegexError.InvalidCharacterClass;
             const sep: u8 = if (op == .intersection) '&' else '-';
             while (i.* + 1 < input.len and input[i.*] == sep and input[i.* + 1] == sep) {
                 i.* += 2; // consume operator
-                try self.appendOwnedClassItem(&items, try self.parseSetOperand(input, i));
+                try self.appendOwnedClassItem(&items, try self.parseSetOperand(input, i, &was_range));
+                if (was_range) return RegexError.InvalidCharacterClass;
             }
         }
 
