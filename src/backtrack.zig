@@ -1288,12 +1288,13 @@ pub const BacktrackEngine = struct {
                 return null;
             };
             defer saved_snap.release(self);
+            const left_is_last = left_has_groups and left_has_choices and self.capturesAreUnread();
             for (left_positions.items) |left_end| {
                 // Restore clean captures before each attempt
                 @memcpy(self.captures, clean_captures);
 
                 // Re-match left to this specific end position to set captures correctly
-                if (left_has_groups) {
+                if (left_has_groups and !left_is_last) {
                     if (left_has_choices) {
                         if (!self.matchNodeConstrained(cur_left, cur_pos, left_end)) continue;
                     } else {
@@ -1309,7 +1310,9 @@ pub const BacktrackEngine = struct {
                     // Only the right side's first end matters here, and the
                     // continuation matcher finds it without collecting the
                     // others (`continuationFirst`).
-                    if (self.matchNode(cur_right, left_end)) |result| return result;
+                    if (self.matchNode(cur_right, left_end)) |result| {
+                        if (!left_is_last or self.matchNodeConstrained(cur_left, cur_pos, left_end)) return result;
+                    }
                 } else if (right_has_choices) {
                     // Right side also has choices - collect all right positions
                     var right_positions = std.ArrayList(usize).initCapacity(self.allocator, 0) catch |err| {
@@ -1323,13 +1326,20 @@ pub const BacktrackEngine = struct {
                         return self.failWith(err, @as(?usize, null));
                     };
 
+                    if (left_is_last) {
+                        if (right_positions.items.len == 0) continue;
+                        @memcpy(self.captures, clean_captures);
+                        if (!self.matchNodeConstrained(cur_left, cur_pos, left_end)) continue;
+                        @memcpy(saved_captures, self.captures);
+                    }
+
                     for (right_positions.items) |right_end| {
                         @memcpy(self.captures, saved_captures);
                         if (self.matchNodeConstrained(cur_right, left_end, right_end)) return right_end;
                     }
                 } else {
                     if (self.matchNode(cur_right, left_end)) |result| {
-                        return result;
+                        if (!left_is_last or self.matchNodeConstrained(cur_left, cur_pos, left_end)) return result;
                     }
                 }
 
@@ -1394,6 +1404,14 @@ pub const BacktrackEngine = struct {
         }
     }
 
+    /// Whether nothing in the pattern reads a capture while it matches. What
+    /// follows a group can then be tried before the group's captures are set,
+    /// which walks its text again: doing that first for every place the group
+    /// can end made `(.*);$` take the square of a line's length.
+    fn capturesAreUnread(self: *BacktrackEngine) bool {
+        return !self.hasBackreference(self.ast_root);
+    }
+
     /// Match a node from pos, constrained to end at exactly target_end.
     /// Sets captures correctly for groups along the way.
     fn matchNodeConstrained(self: *BacktrackEngine, node: *ast.Node, pos: usize, target_end: usize) bool {
@@ -1447,16 +1465,19 @@ pub const BacktrackEngine = struct {
                     defer splits.deinit(self.allocator);
                     self.collectAllMatches(c.left, pos, &splits) catch |err| return self.failWith(err, false);
 
+                    const left_is_last = self.capturesAreUnread();
                     for (splits.items) |split| {
                         if (split > target_end) continue;
                         @memcpy(self.captures, base_captures);
-                        if (!self.matchNodeConstrained(c.left, pos, split)) continue;
+                        if (!left_is_last and !self.matchNodeConstrained(c.left, pos, split)) continue;
 
                         if (self.hasQuantifiers(c.right) or self.hasAlternation(c.right)) {
-                            if (self.matchNodeConstrained(c.right, split, target_end)) return true;
-                        } else if (self.matchNode(c.right, split)) |right_end| {
-                            if (right_end == target_end) return true;
+                            if (!self.matchNodeConstrained(c.right, split, target_end)) continue;
+                        } else {
+                            const right_end = self.matchNode(c.right, split) orelse continue;
+                            if (right_end != target_end) continue;
                         }
+                        if (!left_is_last or self.matchNodeConstrained(c.left, pos, split)) return true;
                     }
                     if (self.canMatchEmpty(c.right)) {
                         @memcpy(self.captures, base_captures);
@@ -2240,6 +2261,7 @@ pub const BacktrackEngine = struct {
                     var saved_snap: CaptureSnapshot = undefined;
                     const saved = saved_snap.take(self) orelse return error.OutOfMemory;
                     defer saved_snap.release(self);
+                    const left_is_last = left_has_groups and left_has_choices and self.capturesAreUnread();
                     for (left_positions.items) |left_end| {
                         // Enumerating the left side ran its loop bodies, and PCRE
                         // does not clear them per iteration, so start each end
@@ -2249,7 +2271,7 @@ pub const BacktrackEngine = struct {
 
                         // Set captures correctly for this left end position (only
                         // needed when the left side has groups — else pure waste).
-                        if (left_has_groups) {
+                        if (left_has_groups and !left_is_last) {
                             if (left_has_choices) {
                                 if (!self.matchNodeConstrained(c.left, pos, left_end)) continue;
                             } else {
@@ -2258,12 +2280,17 @@ pub const BacktrackEngine = struct {
                             }
                         }
 
+                        const first_end = positions.items.len;
                         if (right_has_choices) {
                             try self.collectAllMatches(c.right, left_end, positions);
                         } else {
                             if (self.matchNode(c.right, left_end)) |end| {
                                 try positions.append(self.allocator, end);
                             }
+                        }
+                        if (left_is_last and positions.items.len > first_end) {
+                            @memcpy(self.captures, saved);
+                            if (!self.matchNodeConstrained(c.left, pos, left_end)) positions.shrinkRetainingCapacity(first_end);
                         }
 
                         @memcpy(self.captures, saved);
@@ -4770,4 +4797,18 @@ test "backtrack: step counter increments" {
 
     // Step counter should have increased
     try std.testing.expect(engine.step_count > initial_count);
+}
+
+test "a group that can end anywhere takes linear time when what follows is rare" {
+    const allocator = std.testing.allocator;
+    const Regex = @import("regex.zig").Regex;
+    const text = "  var x = " ++ @as([20_000]u8, @splat('a')) ++ ";" ++ @as([20_000]u8, @splat('b')) ++ "\n";
+    var re = try Regex.compileWithFlags(allocator, "^ {2}var ([A-Za-z_$][\\w$]*) = (.*);", .{ .ecmascript = true, .multiline = true });
+    defer re.deinit();
+    var match = (try re.find(text)) orelse return error.TestExpectedMatch;
+    defer match.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), match.start);
+    try std.testing.expectEqual(@as(usize, 10 + 20_000 + 1), match.end);
+    try std.testing.expectEqualStrings("x", match.captures[0]);
+    try std.testing.expectEqual(@as(usize, 20_000), match.captures[1].len);
 }
