@@ -92,6 +92,12 @@ pub const Regex = struct {
     nfa: compiler.NFA,
     backtrack_engine: ?backtrack.BacktrackEngine,
     ast_tree: ?ast.AST, // Kept for backtracking engine
+    /// Tried first for an ECMAScript pattern on the Thompson route with a lazy
+    /// loop over one character, like `<b>([\\s\\S]*?)<\\/b>`: the backtracker
+    /// walks such a loop straight to where the rest can start, where the
+    /// VM runs every thread on every byte. Runs on a budget linear in the
+    /// input; past it, the Thompson engines answer.
+    lazy_loop_engine: ?backtrack.BacktrackEngine = null,
     engine_type: EngineType,
     capture_count: usize,
     flags: common.CompileFlags,
@@ -430,14 +436,20 @@ pub const Regex = struct {
                 RepeatMatcher.init(repeatTable(ra, effective_flags.case_insensitive))
             else
                 null;
-            tree.deinit();
+            const lazy_loop_engine: ?backtrack.BacktrackEngine = if (flags.ecmascript and !span_only and onepass_plan == null and
+                opt_info.literal_set == null and hasLazyCharacterLoop(tree.root))
+                try backtrack.BacktrackEngine.init(allocator, tree.root, tree.capture_count, flags)
+            else
+                null;
+            if (lazy_loop_engine == null) tree.deinit();
 
             return Regex{
                 .allocator = allocator,
                 .pattern = owned_pattern,
                 .nfa = comp.nfa,
                 .backtrack_engine = null,
-                .ast_tree = null,
+                .ast_tree = if (lazy_loop_engine != null) tree else null,
+                .lazy_loop_engine = lazy_loop_engine,
                 .engine_type = .thompson_nfa,
                 .capture_count = capture_count,
                 .flags = effective_flags,
@@ -465,6 +477,8 @@ pub const Regex = struct {
         if (self.backtrack_engine != null) {
             self.backtrack_engine.?.deinit();
         }
+
+        if (self.lazy_loop_engine) |*engine| engine.deinit();
 
         // Deinit AST tree if present
         if (self.ast_tree != null) {
@@ -1980,6 +1994,23 @@ pub const Regex = struct {
         return self.searchWith(&engine, input, start);
     }
 
+    /// The answer of `lazy_loop_engine`, or null when there is none and the
+    /// Thompson engines have to give it.
+    fn findLazyLoop(self: *const Regex, out_allocator: std.mem.Allocator, input: []const u8, start: usize) !?LazyLoopAnswer {
+        const stored = if (self.lazy_loop_engine) |*engine| engine else return null;
+        var engine = try stored.forSearch();
+        defer engine.deinit();
+        engine.max_steps = 4096 + 2 * (input.len - start);
+        var found = (self.searchWith(&engine, input, start) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        }) orelse return .{ .match = null };
+        defer found.deinit(engine.allocator);
+        return .{ .match = try buildBacktrackMatchWithAllocator(out_allocator, input, found) };
+    }
+
+    const LazyLoopAnswer = struct { match: ?Match };
+
     fn searchWith(self: *const Regex, engine: *backtrack.BacktrackEngine, input: []const u8, start: usize) !?backtrack.BacktrackMatch {
         const prefix: ?[]const u8 = blk: {
             const literal = self.opt_info.literal_prefix orelse break :blk null;
@@ -2235,6 +2266,7 @@ pub const Regex = struct {
             }
             return null;
         }
+        if (try self.findLazyLoop(self.allocator, input, 0)) |answer| return answer.match;
         // Lazy-DFA path for eligible general patterns: the DFA locates the match
         // (bounds directly, or NFA at the start for captures).
         if (self.dfaEligible()) {
@@ -2435,6 +2467,7 @@ pub const Regex = struct {
             return null;
         }
 
+        if (try self.findLazyLoop(out_allocator, input, from)) |answer| return answer.match;
         if (self.dfaEligible()) {
             var tmp: ?dfa.LazyDfa = null;
             defer if (tmp) |*t| t.deinit();
@@ -3980,6 +4013,28 @@ fn byteSetsOverlap(a: ByteSet, b: ByteSet) bool {
 
 /// Whether the pattern contains `\B` outside a lookaround. Flat spines are
 /// walked in place.
+/// Whether a lazy loop with no upper bound repeats a single character.
+fn hasLazyCharacterLoop(root: *ast.Node) bool {
+    var node = root;
+    while (true) switch (node.node_type) {
+        .concat, .alternation => {
+            const step = ast.spine(node);
+            if (hasLazyCharacterLoop(step.side)) return true;
+            node = step.next;
+        },
+        .star, .plus => {
+            const quantifier = if (node.node_type == .star) node.data.star else node.data.plus;
+            if (!quantifier.greedy) switch (quantifier.child.node_type) {
+                .any, .char_class, .class_set => return true,
+                else => {},
+            };
+            node = quantifier.child;
+        },
+        .optional, .repeat, .group => node = ast.onlyChild(node).?,
+        else => return false,
+    };
+}
+
 fn containsNonWordBoundary(root: *ast.Node) bool {
     var node = root;
     while (true) switch (node.node_type) {
@@ -6491,4 +6546,56 @@ test "byte-mode inline modifier with single-entry capture stays on Thompson NFA 
     try std.testing.expectEqual(buf.items.len, found.end);
     try std.testing.expect(found.captures_present[0]);
     try std.testing.expectEqualStrings("or", buf.items[found.capture_spans[0][0]..found.capture_spans[0][1]]);
+}
+
+test "a lazy loop over one character gives the VM's answer" {
+    const allocator = std.testing.allocator;
+    const pieces = [_][]const u8{ "<", "([^>]*)>", "([\\s\\S]*?)", ".*?", "(a*?)b", "<\\/a>", "[^b]+?", "(?:b|c>)", "\\s*>", "$", "\\b", "(x)?", "é", "\\w+?", "(?:[a-c]\\s*)*" };
+    const alphabet = [_][]const u8{ "a", "b", "c", "x", "<", ">", "/", " ", "\n", "B", "é", "<a>", "</a>", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "😀" };
+    var random = std.Random.DefaultPrng.init(0x6c617a79);
+    const r = random.random();
+    var tried: usize = 0;
+    var matched: usize = 0;
+    for (0..3000) |_| {
+        var pattern: std.ArrayList(u8) = .empty;
+        defer pattern.deinit(allocator);
+        for (0..2 + r.uintLessThan(usize, 4)) |_| try pattern.appendSlice(allocator, pieces[r.uintLessThan(usize, pieces.len)]);
+        var regex = Regex.compileWithFlags(allocator, pattern.items, .{
+            .ecmascript = true,
+            .unicode = r.boolean(),
+            .case_insensitive = r.boolean(),
+            .multiline = r.boolean(),
+            .dot_all = r.boolean(),
+        }) catch continue;
+        defer regex.deinit();
+        if (regex.lazy_loop_engine == null) continue;
+        for (0..3) |_| {
+            var input: std.ArrayList(u8) = .empty;
+            defer input.deinit(allocator);
+            // Without `u` an astral character reaches the engine as two
+            // surrogates, never as four bytes.
+            const symbols = if (regex.flags.unicode) alphabet.len else alphabet.len - 1;
+            for (0..r.uintLessThan(usize, 40)) |_| try input.appendSlice(allocator, alphabet[r.uintLessThan(usize, symbols)]);
+            const answer = try regex.findLazyLoop(allocator, input.items, 0) orelse continue;
+            var actual = answer.match;
+            defer if (actual) |*m| m.deinit(allocator);
+            const engine = regex.lazy_loop_engine;
+            regex.lazy_loop_engine = null;
+            defer regex.lazy_loop_engine = engine;
+            var expected = try regex.find(input.items);
+            defer if (expected) |*m| m.deinit(allocator);
+            errdefer std.debug.print("pattern {s}\nflags {any}\ninput {s}\nvm {any}\nloop {any}\n", .{ pattern.items, regex.flags, input.items, if (expected) |m| [2]usize{ m.start, m.end } else null, if (actual) |m| [2]usize{ m.start, m.end } else null });
+            tried += 1;
+            try std.testing.expectEqual(expected == null, actual == null);
+            const want = expected orelse continue;
+            matched += 1;
+            try std.testing.expectEqual(want.start, actual.?.start);
+            try std.testing.expectEqual(want.end, actual.?.end);
+            for (0..want.captures.len) |i| {
+                try std.testing.expectEqual(want.captures_present[i], actual.?.captures_present[i]);
+                if (want.captures_present[i]) try std.testing.expectEqual(want.capture_spans[i], actual.?.capture_spans[i]);
+            }
+        }
+    }
+    try std.testing.expect(tried > 1500 and matched > 300 and tried - matched > 300);
 }

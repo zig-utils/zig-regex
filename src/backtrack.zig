@@ -5073,3 +5073,25 @@ test "backtrack: skipping ahead in a loop finds what stepping through it does" {
     // outcomes came up.
     try std.testing.expect(compared > 2000 and matched > 500 and compared - matched > 500);
 }
+
+test "backtrack: a loop up to a rare closing tag takes few steps" {
+    const allocator = std.testing.allocator;
+    const Regex = @import("regex.zig").Regex;
+    const text = "<script a=\"b\">" ++ @as([20_000]u8, @splat('a')) ++ "</script>" ++ @as([20_000]u8, @splat('b'));
+    var regex = try Regex.compileWithFlags(allocator, "<script\\b([^>]*)>([\\s\\S]*?)<\\/script>", .{ .ecmascript = true, .case_insensitive = true });
+    defer regex.deinit();
+    var engine = try regex.lazy_loop_engine.?.forSearch();
+    defer engine.deinit();
+    var match = engine.findFrom(text, 0) orelse return error.TestExpectedMatch;
+    defer match.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 20_000), match.captures[1].end - match.captures[1].start);
+    try std.testing.expect(engine.steps_taken < 2_000);
+    // Text no start position can get out of is walked once, not per start.
+    const open = @as([20_000]u8, @splat('<'));
+    var lazy = try Regex.compileWithFlags(allocator, "<[\\s\\S]*?(?:a|b)*>", .{ .ecmascript = true });
+    defer lazy.deinit();
+    var second = try lazy.lazy_loop_engine.?.forSearch();
+    defer second.deinit();
+    try std.testing.expect(second.findFrom(&open, 0) == null);
+    try std.testing.expectEqual(@as(?anyerror, null), second.match_error);
+}
