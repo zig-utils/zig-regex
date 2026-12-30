@@ -651,7 +651,7 @@ pub const Optimizer = struct {
         /// May match empty; `set` holds first bytes for the consuming case, and
         /// the caller must also consider what can follow.
         ok_nullable,
-        /// Indeterminate (e.g. `.`, backref, lookaround, Unicode/codepoint
+        /// Indeterminate (e.g. `.`, backref, Unicode/codepoint
         /// classes) — abandon the prefilter.
         fail,
     };
@@ -731,7 +731,9 @@ pub const Optimizer = struct {
                 return collectFirstBytes(node.data.group.child, flags, set);
             },
             // Anchors / empty don't consume — transparent, continue past them.
-            .anchor, .empty => return .ok_nullable,
+            // So do lookarounds: whatever they ask of the text around them, the
+            // match goes on where it was.
+            .anchor, .empty, .lookahead, .lookbehind => return .ok_nullable,
             // A lowerable `class_set` (`\s`, `\S`, `/v` brackets) consumes one
             // code point; mark the UTF-8 lead bytes it can start with.
             // Under case-insensitive Unicode matching, non-ASCII fold partners
@@ -745,7 +747,7 @@ pub const Optimizer = struct {
                 return .ok_consumed;
             },
             // Everything else is indeterminate at the byte level.
-            .any, .backref, .lookahead, .lookbehind, .unicode_property => return .fail,
+            .any, .backref, .unicode_property => return .fail,
         }
     }
 
