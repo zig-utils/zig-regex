@@ -70,6 +70,9 @@ pub const BacktrackEngine = struct {
     answered_with_memo: bool = false,
     /// Reusable top-level continuation scratch hoisted across positions in `findOnce`.
     cont_scratch: ?*ContScratch = null,
+    /// Whether a loop over a single character skips ahead (`skipLoop`). It
+    /// changes no result; the tests turn it off to check that.
+    skip_loops: bool = true,
     /// Every step the last search took, over both its attempts when it ran
     /// two (`step_count` holds only the last attempt's).
     steps_taken: usize = 0,
@@ -763,12 +766,36 @@ pub const BacktrackEngine = struct {
         path_len: usize,
     };
 
+    const ByteSet = [256]bool;
+
+    fn addBytes(set: *ByteSet, more: ByteSet) void {
+        for (set, more) |*has, also| has.* = has.* or also;
+    }
+
+    /// The bytes that can start a match of a continuation, and whether it can
+    /// match without consuming one.
+    const Starts = struct { bytes: ByteSet = @splat(false), nullable: bool = false };
+
+    /// What the matcher has learned about one loop body that consumes a
+    /// single character: which ASCII bytes it was tried on, and which match.
+    const AtomBytes = struct { tried: u128 = 0, matches: u128 = 0 };
+
+    const FlaggedNode = struct { node: usize, flags: FlagsInt };
+
     const ContScratch = struct {
         arena: std.heap.ArenaAllocator,
         choices: std.ArrayList(ContinuationChoice) = .empty,
         in_use: bool = false,
+        /// Loop steps so far: a short search is over before working out what
+        /// `skipLoop` needs would pay off.
+        loop_steps: usize = 0,
+        /// Kept for the whole search: neither depends on the position.
+        atoms: std.AutoHashMapUnmanaged(FlaggedNode, AtomBytes) = .empty,
+        starts: std.AutoHashMapUnmanaged(FlaggedNode, ?Starts) = .empty,
 
         fn deinit(self: *ContScratch, allocator: std.mem.Allocator) void {
+            self.atoms.deinit(allocator);
+            self.starts.deinit(allocator);
             self.choices.deinit(allocator);
             self.arena.deinit();
         }
@@ -989,6 +1016,17 @@ pub const BacktrackEngine = struct {
                                 },
                             }
                         }
+                        if (!reverse) {
+                            const at = try self.skipLoop(repeat, head, position) orelse {
+                                failed = true;
+                                break :repeat;
+                            };
+                            if (at != position) {
+                                position = at;
+                                head = try pool.push(head, .{ .repeat = repeat });
+                                break :repeat;
+                            }
+                        }
                         if (repeat.max == null or repeat.max.? != 0) {
                             const next = ContinuationRepeat{ .child = repeat.child, .min = repeat.min -| 1, .max = if (repeat.max) |max| max - 1 else null, .greedy = repeat.greedy };
                             var child = try pool.push(ContinuationPool.share(head), .{ .advance = .{ .next = next, .start = position, .required = repeat.min != 0 } });
@@ -1069,6 +1107,162 @@ pub const BacktrackEngine = struct {
     }
 
     /// Reset all capture groups
+    /// Whether `node` always consumes exactly one character, whatever is
+    /// around it.
+    fn isSingleCharacter(node: *const ast.Node) bool {
+        return switch (node.node_type) {
+            .literal, .any, .char_class => true,
+            .class_set => !node.data.class_set.hasStrings() and !node.data.class_set.canMatchEmpty(),
+            else => false,
+        };
+    }
+
+    /// The bytes a match of `node` can start with under `flags`, or null when
+    /// that is not known. May name bytes that turn out not to match, never
+    /// leaves one out. `depth` bounds the recursion on nested patterns.
+    fn nodeStarts(self: *BacktrackEngine, node: *ast.Node, flags: common.CompileFlags, depth: u8) ?Starts {
+        if (depth == 0) return null;
+        var starts: Starts = .{};
+        switch (node.node_type) {
+            .empty => starts.nullable = true,
+            .literal => {
+                const byte = node.data.literal;
+                starts.bytes[byte] = true;
+                if (flags.case_insensitive) {
+                    starts.bytes[std.ascii.toLower(byte)] = true;
+                    starts.bytes[std.ascii.toUpper(byte)] = true;
+                }
+            },
+            .char_class => {
+                const class = node.data.char_class;
+                for (0..128) |byte| {
+                    if (if (flags.case_insensitive) class.matchesCI(@intCast(byte)) else class.matches(@intCast(byte)))
+                        starts.bytes[byte] = true;
+                }
+                // Under /iu a word class follows its own folding rules.
+                if (flags.case_insensitive and (flags.unicode or flags.unicode_sets)) return null;
+                @memset(starts.bytes[128..], true);
+            },
+            .class_set => {
+                const set = node.data.class_set;
+                if (set.hasStrings() or set.canMatchEmpty()) return null;
+                const saved = self.flags;
+                self.flags = flags;
+                defer self.flags = saved;
+                for (0..128) |byte| {
+                    if (set.matchLongestMode(&.{@intCast(byte)}, 0, self.classSetCaseFoldMode()) != null) starts.bytes[byte] = true;
+                }
+                @memset(starts.bytes[128..], true);
+            },
+            .concat => {
+                starts = self.nodeStarts(node.data.concat.left, flags, depth - 1) orelse return null;
+                if (starts.nullable) {
+                    const right = self.nodeStarts(node.data.concat.right, flags, depth - 1) orelse return null;
+                    addBytes(&starts.bytes, right.bytes);
+                    starts.nullable = right.nullable;
+                }
+            },
+            .alternation => {
+                starts = self.nodeStarts(node.data.alternation.left, flags, depth - 1) orelse return null;
+                const right = self.nodeStarts(node.data.alternation.right, flags, depth - 1) orelse return null;
+                addBytes(&starts.bytes, right.bytes);
+                starts.nullable = starts.nullable or right.nullable;
+            },
+            .group => {
+                if (node.data.group.mod != null or node.data.group.atomic) return null;
+                starts = self.nodeStarts(node.data.group.child, flags, depth - 1) orelse return null;
+            },
+            .plus => starts = self.nodeStarts(node.data.plus.child, flags, depth - 1) orelse return null,
+            .star, .optional => {
+                const child = if (node.node_type == .star) node.data.star.child else node.data.optional.child;
+                starts = self.nodeStarts(child, flags, depth - 1) orelse return null;
+                starts.nullable = true;
+            },
+            .repeat => {
+                starts = self.nodeStarts(node.data.repeat.child, flags, depth - 1) orelse return null;
+                if (node.data.repeat.bounds.min == 0) starts.nullable = true;
+            },
+            else => return null,
+        }
+        return starts;
+    }
+
+    /// The bytes the rest of the match, `head`, can start with; null when it
+    /// may match at the end of the input or that is not known.
+    fn restStarts(self: *BacktrackEngine, scratch: *ContScratch, head: ?*ContinuationLink) !?ByteSet {
+        var bytes: ByteSet = @splat(false);
+        var flags = self.flags;
+        var link = head;
+        while (link) |current| : (link = current.next) {
+            const node = switch (current.task) {
+                .finish_group => |group| {
+                    flags = group.flags;
+                    continue;
+                },
+                .clear => continue,
+                .node => |node| node,
+                .repeat => |repeat| repeat.child,
+                .advance => |advance| advance.next.child,
+                // Drops choices, which a rest that fails must not do.
+                .commit => return null,
+            };
+            const entry = try scratch.starts.getOrPut(self.allocator, .{ .node = @intFromPtr(node), .flags = @bitCast(flags) });
+            if (!entry.found_existing) entry.value_ptr.* = self.nodeStarts(node, flags, 32);
+            const starts = entry.value_ptr.* orelse return null;
+            addBytes(&bytes, starts.bytes);
+            const optional = switch (current.task) {
+                .repeat => |repeat| repeat.min == 0,
+                .advance => |advance| advance.next.min == 0,
+                else => false,
+            };
+            if (!starts.nullable and !optional) return bytes;
+        }
+        return null;
+    }
+
+    /// Where the loop `repeat` over a single character, at `position` with
+    /// the rest `head`, next has a choice to make. Until the input reaches a
+    /// byte the rest can start with, the only way on is another character of
+    /// the loop, so those are taken here, in one step, without a task and a
+    /// choice for each. Null when the match cannot go on: the loop's body
+    /// stops matching where the rest cannot start.
+    ///
+    /// Stops at every 64th byte too, so the memo sees a state there and a
+    /// later start position does not walk the same text again.
+    fn skipLoop(self: *BacktrackEngine, repeat: ContinuationRepeat, head: ?*ContinuationLink, position: usize) !?usize {
+        if (repeat.min != 0 or repeat.max != null or !isSingleCharacter(repeat.child)) return position;
+        if (position >= self.input.len or !self.skip_loops) return position;
+        const scratch = self.cont_scratch orelse return position;
+        scratch.loop_steps += 1;
+        if (scratch.loop_steps <= 32) return position;
+        const starts = try self.restStarts(scratch, head) orelse return position;
+        if (starts[self.input[position]]) return position;
+        const entry = try scratch.atoms.getOrPut(self.allocator, .{ .node = @intFromPtr(repeat.child), .flags = @bitCast(self.flags) });
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        const atom = entry.value_ptr;
+        const stop = @min(self.input.len, (position | 63) + 1);
+        var at = position;
+        while (at < stop) {
+            const byte = self.input[at];
+            if (starts[byte]) break;
+            if (byte < 128) {
+                const bit = @as(u128, 1) << @intCast(byte);
+                if (atom.tried & bit == 0) {
+                    const end = self.matchNode(repeat.child, at);
+                    if (self.match_error != null or self.step_count > self.max_steps) return position;
+                    atom.tried |= bit;
+                    if (end != null) atom.matches |= bit;
+                }
+                if (atom.matches & bit == 0) return null;
+                at += 1;
+            } else at = self.matchNode(repeat.child, at) orelse {
+                if (self.match_error != null or self.step_count > self.max_steps) return position;
+                return null;
+            };
+        }
+        return at;
+    }
+
     pub fn resetCaptures(self: *BacktrackEngine) void {
         for (self.captures) |*cap| {
             cap.matched = false;
@@ -4811,4 +5005,71 @@ test "a group that can end anywhere takes linear time when what follows is rare"
     try std.testing.expectEqual(@as(usize, 10 + 20_000 + 1), match.end);
     try std.testing.expectEqualStrings("x", match.captures[0]);
     try std.testing.expectEqual(@as(usize, 20_000), match.captures[1].len);
+}
+
+test "backtrack: skipping ahead in a loop finds what stepping through it does" {
+    const allocator = std.testing.allocator;
+    const Regex = @import("regex.zig").Regex;
+    // Loops over one character, what may follow them, and what may hold them.
+    const loops = [_][]const u8{ "[\\s\\S]*?", "[^>]*", "[^>]*?", ".*?", ".*", "\\w+", "\\w*?", "a*", "[^\\s\"'=<>/]+", "\\s*", "(.*?)", "([^>]*)", "(?:x|[^b]*?)", "(?:[a-c]+\\s*)*", "(?:\\s+\\w+?(?:=\\w*)?)*", "(a|[^c])*?" };
+    const rests = [_][]const u8{ "", ">", "<\\/a>", "b\\b", "(b|c)", "(?:<|)x", "c?>", "\\s*>", "$", "[A-C]", "\\W", "(?=b)", "\\1", "(>)\\1", "(?:b(?=c)|>)", "é", "b*?c", "x{2}", "(?:=\\s*)?>" };
+    const starts = [_][]const u8{ "", "<", "<(a|b)", "^", "\\b", "(?:<|x)", "(?<!b)" };
+    const alphabet = [_][]const u8{ "a", "b", "c", "x", "<", ">", "/", "=", " ", "\n", "A", "é", "\u{2028}", "😀", "</a>", "aaaaaaaaaaaaaaaa", "                    " };
+    var random = std.Random.DefaultPrng.init(0x736b6970);
+    const r = random.random();
+    var compared: usize = 0;
+    var matched: usize = 0;
+    var round: usize = 0;
+    while (round < 3000) : (round += 1) {
+        var pattern: std.ArrayList(u8) = .empty;
+        defer pattern.deinit(allocator);
+        try pattern.appendSlice(allocator, starts[r.uintLessThan(usize, starts.len)]);
+        for (0..1 + r.uintLessThan(usize, 2)) |_| {
+            try pattern.appendSlice(allocator, loops[r.uintLessThan(usize, loops.len)]);
+            try pattern.appendSlice(allocator, rests[r.uintLessThan(usize, rests.len)]);
+        }
+        const ecmascript = r.uintLessThan(u8, 4) != 0;
+        var regex = Regex.compileWithFlags(allocator, pattern.items, .{
+            .ecmascript = ecmascript,
+            .unicode = ecmascript and r.boolean(),
+            .case_insensitive = r.boolean(),
+            .multiline = r.boolean(),
+            .dot_all = r.boolean(),
+        }) catch continue;
+        defer regex.deinit();
+        const compiled = &(regex.backtrack_engine orelse continue);
+        for (0..3) |_| {
+            var input: std.ArrayList(u8) = .empty;
+            defer input.deinit(allocator);
+            for (0..r.uintLessThan(usize, 60)) |_| try input.appendSlice(allocator, alphabet[r.uintLessThan(usize, alphabet.len)]);
+            var skipping = try compiled.forSearch();
+            defer skipping.deinit();
+            var stepping = try compiled.forSearch();
+            defer stepping.deinit();
+            stepping.skip_loops = false;
+            stepping.max_steps = 20_000;
+            skipping.max_steps = 20_000;
+            var expected = stepping.findFrom(input.items, 0);
+            defer if (expected) |*m| m.deinit(allocator);
+            var actual = skipping.findFrom(input.items, 0);
+            defer if (actual) |*m| m.deinit(allocator);
+            if (stepping.match_error != null or stepping.step_count > stepping.max_steps) continue;
+            errdefer std.debug.print("pattern {s}\ninput {s}\n", .{ pattern.items, input.items });
+            try std.testing.expectEqual(@as(?anyerror, null), skipping.match_error);
+            try std.testing.expectEqual(expected == null, actual == null);
+            compared += 1;
+            if (expected) |want| {
+                matched += 1;
+                try std.testing.expectEqual(want.start, actual.?.start);
+                try std.testing.expectEqual(want.end, actual.?.end);
+                for (want.captures, actual.?.captures) |a, b| {
+                    try std.testing.expectEqual(a.matched, b.matched);
+                    if (a.matched) try std.testing.expectEqual(a, b);
+                }
+            }
+        }
+    }
+    // The sample is only worth something when most of it ran and both
+    // outcomes came up.
+    try std.testing.expect(compared > 2000 and matched > 500 and compared - matched > 500);
 }
