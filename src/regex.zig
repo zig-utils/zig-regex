@@ -2001,6 +2001,7 @@ pub const Regex = struct {
         var engine = try stored.forSearch();
         defer engine.deinit();
         engine.max_steps = 4096 + 2 * (input.len - start);
+        engine.steps_per_start = 0;
         var found = (self.searchWith(&engine, input, start) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
@@ -6598,4 +6599,69 @@ test "a lazy loop over one character gives the VM's answer" {
         }
     }
     try std.testing.expect(tried > 1500 and matched > 300 and tried - matched > 300);
+}
+
+test "a pattern that begins with a lookaround skips to its first letters and finds the same" {
+    const allocator = std.testing.allocator;
+    const patterns = [_][]const u8{
+        "(?<![\\w$])(?:cn|tw(?!\\()|(?:add|re)C)(?=[(`])", "(?<![\\w-])c-[a-z]+(?![\\w-])",
+        "(?=a|c)[a-c]+",                                   "(?!ab)[ab]c?",
+        "(?<=a)(?=b)b|c",                                  "(?:(?=x)|c)(?<!a)n?",
+        "(?<!a)(?:)b*a",                                   "(?<=(a))\\1n",
+        "(?=(\\w))\\1\\(",
+    };
+    var random = std.Random.DefaultPrng.init(42);
+    const letters = "abcnrtwC(`$ -x\xc3\xa9";
+    for (patterns) |pattern| {
+        var filtered = try Regex.compileWithFlags(allocator, pattern, .{ .ecmascript = true });
+        defer filtered.deinit();
+        var plain = try Regex.compileWithFlags(allocator, pattern, .{ .ecmascript = true });
+        defer plain.deinit();
+        plain.opt_info.first_bytes = null;
+        plain.opt_info.first_byte_single = null;
+        for (0..400) |_| {
+            var input: std.ArrayList(u8) = .empty;
+            defer input.deinit(allocator);
+            for (0..random.random().uintLessThan(usize, 24)) |_| {
+                const at = random.random().uintLessThan(usize, letters.len - 1);
+                try input.appendSlice(allocator, if (letters[at] >= 0x80) "\xc3\xa9" else letters[at .. at + 1]);
+            }
+            var from: usize = 0;
+            while (from <= input.items.len) {
+                var expected = (try plain.findFrom(input.items, from)) orelse {
+                    try std.testing.expect(try filtered.findFrom(input.items, from) == null);
+                    break;
+                };
+                defer expected.deinit(allocator);
+                var found = (try filtered.findFrom(input.items, from)) orelse return error.TestUnexpectedResult;
+                defer found.deinit(allocator);
+                try std.testing.expectEqual(expected.start, found.start);
+                try std.testing.expectEqual(expected.end, found.end);
+                from = @max(expected.end, expected.start + 1);
+                while (from < input.items.len and input.items[from] & 0xC0 == 0x80) from += 1;
+            }
+        }
+    }
+}
+
+test "a long text does not use up the step limit of a search" {
+    const allocator = std.testing.allocator;
+    var re = try Regex.compileWithFlags(allocator, "(?<![\\w$])(?:[a-z]+|tw)(?=[(`])", .{ .ecmascript = true });
+    defer re.deinit();
+    re.backtrack_engine.?.max_steps = 2_000;
+    const text = try allocator.alloc(u8, 60_000);
+    defer allocator.free(text);
+    for (text, 0..) |*byte, i| byte.* = "const row = 1; "[i % 15];
+    try std.testing.expect(try re.findFrom(text, 0) == null);
+    @memcpy(text[text.len - 3 ..], " w(");
+    var found = (try re.findFrom(text, 0)) orelse return error.TestUnexpectedResult;
+    defer found.deinit(allocator);
+    try std.testing.expectEqual(text.len - 1, found.end);
+
+    // One start that runs away still ends the search.
+    var runaway = try Regex.compileWithFlags(allocator, "(a+)\\1(a+)\\2[bc]", .{ .ecmascript = true });
+    defer runaway.deinit();
+    runaway.backtrack_engine.?.max_steps = 2_000;
+    @memset(text[0..400], 'a');
+    try std.testing.expectError(error.Timeout, runaway.findFrom(text[0..400], 0));
 }

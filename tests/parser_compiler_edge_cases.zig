@@ -1046,11 +1046,14 @@ test "backtrack: literal prefilter preserves scoped flags assertions and capture
     }
 }
 
+// Every start has a small share of its own, so that a long text is not taken
+// for a runaway match. What a start takes beyond it adds up over the search.
 test "backtrack: literal prefilter retains one budget across candidate starts" {
     const allocator = std.testing.allocator;
     var re = try Regex.compileWithFlags(allocator, "==(.+?)==", .{ .ecmascript = true });
     defer re.deinit();
     re.backtrack_engine.?.max_steps = 100;
+    re.backtrack_engine.?.steps_per_start = 2;
     try std.testing.expectError(error.Timeout, re.find("==x\n==x\n==x\n==x\n==x\n==x\n==x\n==x\n==x\n==x\n==x\n==x\n==x\n==x\n==x\n"));
     var found = (try re.find("==yes==")).?;
     defer found.deinit(allocator);

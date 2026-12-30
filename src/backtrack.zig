@@ -73,6 +73,14 @@ pub const BacktrackEngine = struct {
     /// Whether a loop over a single character skips ahead (`skipLoop`). It
     /// changes no result; the tests turn it off to check that.
     skip_loops: bool = true,
+    /// How many steps of each start that failed do not count towards
+    /// `max_steps`. The limit is there for a match that runs away, and a long
+    /// text takes many steps without any of its starts doing that.
+    steps_per_start: usize = 256,
+    /// The steps the current attempt has been let off, and the most that
+    /// `step_count` came to before one of those times.
+    forgiven_steps: usize = 0,
+    peak_steps: usize = 0,
     /// Every step the last search took, over both its attempts when it ran
     /// two (`step_count` holds only the last attempt's).
     steps_taken: usize = 0,
@@ -202,19 +210,19 @@ pub const BacktrackEngine = struct {
         self.answered_with_memo = false;
         if (!self.memoApplies()) {
             const found = self.findOnce(input, start, prefix, first_bytes, first_byte_single, false);
-            self.steps_taken = self.step_count;
+            self.steps_taken = self.forgiven_steps + self.step_count;
             return found;
         }
         const budget = self.max_steps;
         self.max_steps = budget / 2;
         const found = self.findOnce(input, start, prefix, first_bytes, first_byte_single, true);
         self.max_steps = budget;
-        const first_attempt = self.step_count;
+        const first_attempt = self.forgiven_steps + self.step_count;
         const outgrown = found == null and (self.step_count > budget / 2 or
             (if (self.match_error) |err| err == error.MemoExhausted or err == error.Timeout else false));
         if (outgrown) {
             const rerun = self.findOnce(input, start, prefix, first_bytes, first_byte_single, false);
-            self.steps_taken = first_attempt + self.step_count;
+            self.steps_taken = first_attempt + self.forgiven_steps + self.step_count;
             return rerun;
         }
         self.steps_taken = first_attempt;
@@ -307,6 +315,14 @@ pub const BacktrackEngine = struct {
         if (start > input.len) return null;
         var pos: usize = common.matchStartAtOrAfter(input, start, self.flags);
         self.step_count = 0;
+        self.forgiven_steps = 0;
+        self.peak_steps = 0;
+        // What the search needed of the budget is the most it had used at once.
+        defer {
+            const last = self.step_count;
+            self.step_count = @max(last, self.peak_steps);
+            self.forgiven_steps -= self.step_count - last;
+        }
         self.match_error = null;
         const use_memo = self.memoApplies();
         const capture_continuations = (self.flags.ecmascript and
@@ -387,6 +403,10 @@ pub const BacktrackEngine = struct {
             if (anchored_start) break;
             if (pos == input.len) break;
             pos = common.nextMatchStart(input, pos, self.flags);
+            self.peak_steps = @max(self.peak_steps, self.step_count);
+            const forgiven = @min(self.step_count, self.steps_per_start);
+            self.step_count -= forgiven;
+            self.forgiven_steps += forgiven;
         }
         return null;
     }
