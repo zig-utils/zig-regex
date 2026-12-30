@@ -1240,9 +1240,67 @@ pub const BacktrackEngine = struct {
         return null;
     }
 
+    /// ASCII text a match has to go on with, as far as it is known.
+    const Spelling = struct {
+        bytes: [16]u8 = undefined,
+        folded: [16]bool = undefined,
+        len: usize = 0,
+
+        /// Adds what `node` always starts with, and says whether that is all
+        /// of it.
+        fn add(self: *Spelling, node: *const ast.Node, fold: bool, depth: u8) bool {
+            if (depth == 0) return false;
+            var current = node;
+            while (current.node_type == .concat) : (current = current.data.concat.right) {
+                if (!self.add(current.data.concat.left, fold, depth - 1)) return false;
+            }
+            switch (current.node_type) {
+                .empty => return true,
+                .literal => {
+                    const byte = current.data.literal;
+                    if (byte >= 128 or self.len == self.bytes.len) return false;
+                    self.folded[self.len] = fold and std.ascii.isAlphabetic(byte);
+                    self.bytes[self.len] = if (fold) std.ascii.toLower(byte) else byte;
+                    self.len += 1;
+                    return true;
+                },
+                .group => {
+                    const group = current.data.group;
+                    return group.mod == null and !group.atomic and self.add(group.child, fold, depth - 1);
+                },
+                else => return false,
+            }
+        }
+
+        fn isAt(self: *const Spelling, input: []const u8, at: usize) bool {
+            if (input.len - at < self.len) return false;
+            for (self.bytes[0..self.len], self.folded[0..self.len], input[at..][0..self.len]) |want, fold, byte| {
+                if (want != if (fold) std.ascii.toLower(byte) else byte) return false;
+            }
+            return true;
+        }
+    };
+
+    fn restSpelling(self: *BacktrackEngine, head: ?*ContinuationLink) Spelling {
+        var spelling: Spelling = .{};
+        var flags = self.flags;
+        var link = head;
+        while (link) |current| : (link = current.next) switch (current.task) {
+            .finish_group => |group| flags = group.flags,
+            .clear => {},
+            .node => |node| {
+                // Under /iu a letter can also be spelled outside of ASCII.
+                if (flags.case_insensitive and (flags.unicode or flags.unicode_sets)) break;
+                if (!spelling.add(node, flags.case_insensitive, 32)) break;
+            },
+            else => break,
+        };
+        return spelling;
+    }
+
     /// Where the loop `repeat` over a single character, at `position` with
     /// the rest `head`, next has a choice to make. Until the input reaches a
-    /// byte the rest can start with, the only way on is another character of
+    /// text the rest can start with, the only way on is another character of
     /// the loop, so those are taken here, in one step, without a task and a
     /// choice for each. Null when the match cannot go on: the loop's body
     /// stops matching where the rest cannot start.
@@ -1256,7 +1314,8 @@ pub const BacktrackEngine = struct {
         scratch.loop_steps += 1;
         if (scratch.loop_steps <= 32) return position;
         const starts = try self.restStarts(scratch, head) orelse return position;
-        if (starts[self.input[position]]) return position;
+        const spelling = self.restSpelling(head);
+        if (starts[self.input[position]] and spelling.isAt(self.input, position)) return position;
         const entry = try scratch.atoms.getOrPut(self.allocator, .{ .node = @intFromPtr(repeat.child), .flags = @bitCast(self.flags) });
         if (!entry.found_existing) entry.value_ptr.* = .{};
         const atom = entry.value_ptr;
@@ -1264,7 +1323,7 @@ pub const BacktrackEngine = struct {
         var at = position;
         while (at < stop) {
             const byte = self.input[at];
-            if (starts[byte]) break;
+            if (starts[byte] and spelling.isAt(self.input, at)) break;
             if (byte < 128) {
                 const bit = @as(u128, 1) << @intCast(byte);
                 if (atom.tried & bit == 0) {
@@ -5028,11 +5087,13 @@ test "a group that can end anywhere takes linear time when what follows is rare"
 }
 
 test "backtrack: skipping ahead in a loop finds what stepping through it does" {
-    const allocator = std.testing.allocator;
+    // The testing allocator records a stack trace for every allocation, which
+    // would be nearly all of this test's time.
+    const allocator = std.heap.smp_allocator;
     const Regex = @import("regex.zig").Regex;
     // Loops over one character, what may follow them, and what may hold them.
     const loops = [_][]const u8{ "[\\s\\S]*?", "[^>]*", "[^>]*?", ".*?", ".*", "\\w+", "\\w*?", "a*", "[^\\s\"'=<>/]+", "\\s*", "(.*?)", "([^>]*)", "(?:x|[^b]*?)", "(?:[a-c]+\\s*)*", "(?:\\s+\\w+?(?:=\\w*)?)*", "(a|[^c])*?" };
-    const rests = [_][]const u8{ "", ">", "<\\/a>", "b\\b", "(b|c)", "(?:<|)x", "c?>", "\\s*>", "$", "[A-C]", "\\W", "(?=b)", "\\1", "(>)\\1", "(?:b(?=c)|>)", "é", "b*?c", "x{2}", "(?:=\\s*)?>" };
+    const rests = [_][]const u8{ "", ">", "<\\/a>", "b\\b", "(b|c)", "(?:<|)x", "c?>", "\\s*>", "$", "[A-C]", "\\W", "(?=b)", "\\1", "(>)\\1", "(?:b(?=c)|>)", "é", "b*?c", "x{2}", "(?:=\\s*)?>", "<\\/A", "aab*", "(a(?:b)c)x", "ab|<" };
     const starts = [_][]const u8{ "", "<", "<(a|b)", "^", "\\b", "(?:<|x)", "(?<!b)" };
     const alphabet = [_][]const u8{ "a", "b", "c", "x", "<", ">", "/", "=", " ", "\n", "A", "é", "\u{2028}", "😀", "</a>", "aaaaaaaaaaaaaaaa", "                    " };
     var random = std.Random.DefaultPrng.init(0x736b6970);
@@ -5097,7 +5158,13 @@ test "backtrack: skipping ahead in a loop finds what stepping through it does" {
 test "backtrack: a loop up to a rare closing tag takes few steps" {
     const allocator = std.testing.allocator;
     const Regex = @import("regex.zig").Regex;
-    const text = "<script a=\"b\">" ++ @as([20_000]u8, @splat('a')) ++ "</script>" ++ @as([20_000]u8, @splat('b'));
+    // The text is full of closing tags, only not of this one.
+    var page: std.ArrayList(u8) = .empty;
+    defer page.deinit(allocator);
+    try page.appendSlice(allocator, "<script a=\"b\">");
+    for (0..2_500) |_| try page.appendSlice(allocator, "</a> aa ");
+    try page.appendSlice(allocator, "</script>" ++ @as([20_000]u8, @splat('b')));
+    const text = page.items;
     var regex = try Regex.compileWithFlags(allocator, "<script\\b([^>]*)>([\\s\\S]*?)<\\/script>", .{ .ecmascript = true, .case_insensitive = true });
     defer regex.deinit();
     var engine = try regex.lazy_loop_engine.?.forSearch();
