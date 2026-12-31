@@ -254,6 +254,14 @@ pub const Regex = struct {
                 opt_info.first_bytes = folded;
             }
             if (opt_info.literal_prefix) |lp| {
+                // Unicode folding maps U+212A to `k` and U+017F to `s`.
+                const wide = flags.unicode or flags.unicode_sets;
+                var len: usize = 0;
+                while (len < lp.len and lp[len] < 0x80) : (len += 1) switch (lp[len]) {
+                    'k', 'K', 's', 'S' => if (wide) break,
+                    else => {},
+                };
+                if (len >= 2) opt_info.folded_prefix = try std.ascii.allocLowerString(allocator, lp[0..len]);
                 allocator.free(lp);
                 opt_info.literal_prefix = null;
             }
@@ -261,7 +269,10 @@ pub const Regex = struct {
                 allocator.free(rl);
                 opt_info.required_literal = null;
             }
-            opt_info.first_byte_single = null;
+            // A lone byte without another case still is one.
+            if (opt_info.first_byte_single) |b| if (std.ascii.isAlphabetic(b) or b >= 0x80) {
+                opt_info.first_byte_single = null;
+            };
         }
 
         // Collect named captures from AST
@@ -2028,7 +2039,12 @@ pub const Regex = struct {
             const b = self.opt_info.first_byte_single orelse break :blk null;
             break :blk if (b < 0x80) b else null;
         } else null;
-        const result = engine.findFromWithPrefilter(input, start, prefix, fb, single);
+        const result = engine.findFromWithPrefilter(input, start, .{
+            .prefix = prefix,
+            .first_bytes = fb,
+            .first_byte_single = single,
+            .folded_prefix = if (fb_ok) self.opt_info.folded_prefix else null,
+        });
         if (engine.match_error) |err| return err;
         if (engine.step_count > engine.max_steps) return error.Timeout;
         return result;

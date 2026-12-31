@@ -186,3 +186,26 @@ test "case insensitive ascii unicode literal matches non-ascii folds" {
     defer long_s.deinit();
     try std.testing.expect(try long_s.isMatch("Ss\u{017F}"));
 }
+
+test "case insensitive search skips to the first letters without missing a match" {
+    const allocator = std.testing.allocator;
+    const Case = struct { pattern: []const u8, input: []const u8, start: ?usize, unicode: bool = false };
+    for ([_]Case{
+        .{ .pattern = "<script\\b[^>]*>([\\s\\S]*?)</script>", .input = "<scripts><p><SCRipt a>x</Script>", .start = 12 },
+        .{ .pattern = "<script\\b[^>]*>([\\s\\S]*?)</script>", .input = "<scrip><s <\u{e9}<\u{1F600}<", .start = null },
+        .{ .pattern = "Ab(.*?)c", .input = "a\u{e9}abc ABxC", .start = 3 },
+        .{ .pattern = "Ab(.*?)c", .input = "aab", .start = null },
+        // Only with the u flag do a Kelvin sign and a long s match k and s.
+        .{ .pattern = "<skip(.*?)>", .input = "<\u{17F}\u{212A}ip>", .start = 0, .unicode = true },
+        .{ .pattern = "<skip(.*?)>", .input = "<\u{17F}\u{212A}ip><SKIP>", .start = 9 },
+        .{ .pattern = "(?-i:aB)(.*?)c", .input = "ab.c Ab.c aB.C", .start = 10 },
+        .{ .pattern = "^ab(.*?)c", .input = "xabc", .start = null },
+    }) |case| {
+        errdefer std.debug.print("/{s}/i\n", .{case.pattern});
+        var regex = try Regex.compileWithFlags(allocator, case.pattern, .{ .case_insensitive = true, .ecmascript = true, .unicode = case.unicode });
+        defer regex.deinit();
+        var found = try regex.find(case.input);
+        defer if (found) |*match| match.deinit(allocator);
+        try std.testing.expectEqual(case.start, if (found) |match| match.start else null);
+    }
+}

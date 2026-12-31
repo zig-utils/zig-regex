@@ -58,6 +58,10 @@ pub const OptimizationInfo = struct {
     /// to candidates with a SIMD `indexOfScalar` instead of a scalar table walk.
     first_byte_single: ?u8 = null,
 
+    /// Under `i`, in place of `literal_prefix`: the ASCII start of it, in lower
+    /// case, up to a letter that something outside ASCII also stands for.
+    folded_prefix: ?[]const u8 = null,
+
     /// Whether the pattern contains any position assertion (^ $ \A \z \b \B).
     /// The lazy DFA can't represent these, so it's disabled when true.
     has_assertions: bool = false,
@@ -102,6 +106,7 @@ pub const OptimizationInfo = struct {
         if (self.literal_prefix) |prefix| {
             allocator.free(prefix);
         }
+        if (self.folded_prefix) |prefix| allocator.free(prefix);
         if (self.exact_literal) |lit| {
             allocator.free(lit);
         }

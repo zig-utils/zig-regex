@@ -196,32 +196,42 @@ pub const BacktrackEngine = struct {
     /// start of every match. It borrows the caller's immutable analysis. ASCII
     /// candidate positions also preserve Unicode code-point search boundaries.
     pub fn findFromWithPrefix(self: *BacktrackEngine, input: []const u8, start: usize, prefix: ?[]const u8) ?BacktrackMatch {
-        return self.findFromWithPrefilter(input, start, prefix, null, null);
+        return self.findFromWithPrefilter(input, start, .{ .prefix = prefix });
     }
+
+    /// What is known about where a match can start. Each borrows the caller's
+    /// immutable analysis.
+    pub const Prefilter = struct {
+        /// See `findFromWithPrefix`.
+        prefix: ?[]const u8 = null,
+        first_bytes: ?*const [256]bool = null,
+        first_byte_single: ?u8 = null,
+        /// Lower-case ASCII that every match starts with in one case or
+        /// another, for a pattern that ignores case.
+        folded_prefix: ?[]const u8 = null,
+    };
 
     pub fn findFromWithPrefilter(
         self: *BacktrackEngine,
         input: []const u8,
         start: usize,
-        prefix: ?[]const u8,
-        first_bytes: ?*const [256]bool,
-        first_byte_single: ?u8,
+        starts: Prefilter,
     ) ?BacktrackMatch {
         self.answered_with_memo = false;
         if (!self.memoApplies()) {
-            const found = self.findOnce(input, start, prefix, first_bytes, first_byte_single, false);
+            const found = self.findOnce(input, start, starts, false);
             self.steps_taken = self.forgiven_steps + self.step_count;
             return found;
         }
         const budget = self.max_steps;
         self.max_steps = budget / 2;
-        const found = self.findOnce(input, start, prefix, first_bytes, first_byte_single, true);
+        const found = self.findOnce(input, start, starts, true);
         self.max_steps = budget;
         const first_attempt = self.forgiven_steps + self.step_count;
         const outgrown = found == null and (self.step_count > budget / 2 or
             (if (self.match_error) |err| err == error.MemoExhausted or err == error.Timeout else false));
         if (outgrown) {
-            const rerun = self.findOnce(input, start, prefix, first_bytes, first_byte_single, false);
+            const rerun = self.findOnce(input, start, starts, false);
             self.steps_taken = first_attempt + self.forgiven_steps + self.step_count;
             return rerun;
         }
@@ -305,9 +315,7 @@ pub const BacktrackEngine = struct {
         self: *BacktrackEngine,
         input: []const u8,
         start: usize,
-        prefix: ?[]const u8,
-        first_bytes: ?*const [256]bool,
-        first_byte_single: ?u8,
+        starts: Prefilter,
         allow_memo: bool,
     ) ?BacktrackMatch {
         self.input = input;
@@ -345,23 +353,29 @@ pub const BacktrackEngine = struct {
         const anchored_start = self.isAnchoredStart(self.ast_root);
         if (anchored_start and pos > 0) return null;
         while (pos <= input.len) {
-            if (prefix) |literal| {
+            if (starts.prefix) |literal| {
                 // ECMA-262 RegExpBuiltinExec searches starts in order. A
                 // required literal rules out intervening starts without
                 // executing matching states; all real candidates still share
                 // the single budget initialized above.
                 pos += std.mem.indexOf(u8, input[pos..], literal) orelse return null;
                 if (anchored_start and pos > 0) return null;
-            } else if (first_byte_single) |b| {
+            } else if (starts.first_byte_single) |b| {
                 if (pos >= input.len) return null;
                 pos = std.mem.indexOfScalarPos(u8, input, pos, b) orelse return null;
                 if (anchored_start and pos > 0) return null;
-            } else if (first_bytes) |fb| {
+            } else if (starts.first_bytes) |fb| {
                 if (pos >= input.len) return null;
-                while (pos < input.len and !fb[input[pos]]) pos = common.nextMatchStart(input, pos, self.flags);
+                while (pos < input.len and !fb[input[pos]])
+                    pos = if (input[pos] < 0x80) pos + 1 else common.nextMatchStart(input, pos, self.flags);
                 if (pos >= input.len) return null;
                 if (anchored_start and pos > 0) return null;
             }
+            if (starts.folded_prefix) |literal| if (!std.ascii.startsWithIgnoreCase(input[pos..], literal)) {
+                if (anchored_start) return null;
+                pos = common.nextMatchStart(input, pos, self.flags);
+                continue;
+            };
             self.resetCaptures();
             const end = if (capture_continuations)
                 self.matchWithContinuations(self.ast_root, pos, false, .first) catch |err| {
