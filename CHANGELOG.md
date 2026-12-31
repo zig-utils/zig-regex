@@ -1,5 +1,40 @@
 # Changelog
 
+## v0.5.6 (2026-12-31)
+
+[Compare changes](https://github.com/zig-utils/zig-regex/compare/v0.5.5...v0.5.6)
+
+### Performance Improvements
+
+- **backtrack**: skip to the first letters when case is ignored ([`429fb58`](https://github.com/zig-utils/zig-regex/commit/429fb58cd4bcfb4bbba9546410cdce9f236a5041)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **backtrack**: skip a loop to the whole text that follows it ([`7deeca6`](https://github.com/zig-utils/zig-regex/commit/7deeca6c24f7f152a2dc3883f8795a13f8de053a)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **backtrack**: skip to the first letters behind a lookaround ([`9d2a925`](https://github.com/zig-utils/zig-regex/commit/9d2a925fb1e3fc8f97c7beb3a4bbe83e6918c031)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **regex**: try the backtracker first for lazy loops over one character ([`f9a6a53`](https://github.com/zig-utils/zig-regex/commit/f9a6a53fa20b3ef753d8ad1b5836f7a45a8a151a)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **backtrack**: skip ahead in a loop over one character ([`683cbce`](https://github.com/zig-utils/zig-regex/commit/683cbce9bfccc35a13d7a7fa1e8dc7aa52e59f3b)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **backtrack**: match what follows a group before setting its captures ([`c437cff`](https://github.com/zig-utils/zig-regex/commit/c437cff011dd4fd8c9659e78f12cb7bd81ac5462)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+
+### Bug Fixes
+
+- **backtrack**: do not count a long text as a runaway match ([`99a742e`](https://github.com/zig-utils/zig-regex/commit/99a742e3da86e011f921bb94e9db604f56551693)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **regex**: compile every valid ECMAScript pattern ([`f191f10`](https://github.com/zig-utils/zig-regex/commit/f191f10309091b9745f7d27f772c7c99d308ba85)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **parser**: reject ranges as operands of v-mode set operators ([`a34d312`](https://github.com/zig-utils/zig-regex/commit/a34d3125331302c99dc8a613caeff541020c6450)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+
+### Documentation
+
+- **skills**: add regex-benchmarks skill ([`d66fd78`](https://github.com/zig-utils/zig-regex/commit/d66fd78f013e198dc605a59ec516af632a658cf0)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **skills**: add regex-testing-and-regressions skill ([`c931b3a`](https://github.com/zig-utils/zig-regex/commit/c931b3a55bee22b5c3a448024491ebcc406d06a6)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **skills**: add regex-development skill ([`1d8a202`](https://github.com/zig-utils/zig-regex/commit/1d8a202d93245913e368eec1ea9642ce03b42a90)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+
+### Chores
+
+- **skills**: add skill index and .agents/skills symlink ([`fa67fb8`](https://github.com/zig-utils/zig-regex/commit/fa67fb803be986e25271e2c9603aff4e91a6b5ee)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **deps**: depend on Zig 0.17.1 ([`837f995`](https://github.com/zig-utils/zig-regex/commit/837f9957784ef47b4e43dc819f3916b16aec4f4c)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+- **deps**: lock Zig 0.17.1 and zlib 1.3.2.1 ([`5a43cbd`](https://github.com/zig-utils/zig-regex/commit/5a43cbd5f947583ddc28403e13afdf846946d03d)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+
+### Contributors
+
+- [@chrisbbreuer](https://github.com/chrisbbreuer)
+
 ## v0.5.5 (2026-12-25)
 
 [Compare changes](https://github.com/zig-utils/zig-regex/compare/v0.5.4...v0.5.5)
