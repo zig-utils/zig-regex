@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.5.7 (2027-01-02)
+
+[Compare changes](https://github.com/zig-utils/zig-regex/compare/v0.5.6...v0.5.7)
+
+### Performance Improvements
+
+- **class**: check only the characters a class lists for other cases ([`0e14adf`](https://github.com/zig-utils/zig-regex/commit/0e14adfbeceb7bfdc091a36026801e777434369c)) by [@chrisbbreuer](https://github.com/chrisbbreuer)
+
+### Contributors
+
+- [@chrisbbreuer](https://github.com/chrisbbreuer)
+
 ## v0.5.6 (2026-12-31)
 
 [Compare changes](https://github.com/zig-utils/zig-regex/compare/v0.5.5...v0.5.6)
