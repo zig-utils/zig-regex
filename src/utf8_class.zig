@@ -57,57 +57,47 @@ pub fn compilable(set: *const ClassSet) bool {
     return true;
 }
 
-fn countSmallPositiveCps(set: *const ClassSet, cap: usize) ?usize {
-    if (set.op != .union_ or set.negated) return null;
-    var total: usize = 0;
-    for (set.items) |it| {
-        switch (it) {
-            .range => |r| {
-                if (r.lo > r.hi) continue;
-                const span: usize = @as(usize, r.hi - r.lo) + 1;
-                if (span > cap - total) return null;
-                total += span;
-            },
-            .string => |s| {
-                if (s.len != 1) return null;
-                if (total + 1 > cap) return null;
-                total += 1;
-            },
-            .nested => |n| {
-                const sub = countSmallPositiveCps(n, cap - total) orelse return null;
-                total += sub;
-            },
-            .property => return null,
-        }
-    }
-    return total;
+/// Members written out in a class that are checked one by one; more than this
+/// and scanning the ~1,400 folds costs less.
+const MAX_CHECKED_MEMBERS = 64;
+
+/// Case invariance of a class whose nested operands are all invariant, or null
+/// when its own members are too many to go through. Sets that are closed under
+/// folding stay closed in a union, an intersection, a difference and a
+/// complement, so only the members written out in a union are left to check:
+/// `[^>]` asks about `>` and `[\s\S]` about nothing.
+fn caseInvariantByMembers(set: *const ClassSet) ?bool {
+    var members: usize = 0;
+    for (set.items) |item| switch (item) {
+        .nested => {},
+        .range => |r| if (r.lo <= r.hi) {
+            members += @as(usize, r.hi - r.lo) + 1;
+        },
+        .string => |s| {
+            if (s.len != 1) return null;
+            members += 1;
+        },
+        .property => return null,
+    };
+    if (members == 0) return true;
+    if (set.op != .union_ or members > MAX_CHECKED_MEMBERS) return null;
+    for (set.items) |item| switch (item) {
+        .range => |r| {
+            var cp: u32 = r.lo;
+            while (cp <= r.hi) : (cp += 1) if (!hasFoldPartners(set, @intCast(cp))) return false;
+        },
+        .string => |s| if (!hasFoldPartners(set, @intCast(s[0]))) return false,
+        else => {},
+    };
+    return true;
 }
 
-fn smallPositiveCaseInvariant(set: *const ClassSet, root: *const ClassSet) bool {
-    const folds = @import("unicode_casefold_data.zig");
+/// Whether the other cases of a member are in the class too. What a negated
+/// class lists is what it leaves out, and its complement is closed when it is.
+fn hasFoldPartners(set: *const ClassSet, member: u21) bool {
     var buf: [4]u21 = undefined;
-    for (set.items) |it| {
-        switch (it) {
-            .range => |r| {
-                if (r.lo > r.hi) continue;
-                var cp = r.lo;
-                while (cp <= r.hi) : (cp += 1) {
-                    for (folds.simpleFoldClass(cp, &buf)) |partner| {
-                        if (!root.matchesMode(partner, .none)) return false;
-                    }
-                    if (cp == MAX_CP) break;
-                }
-            },
-            .string => |s| {
-                for (folds.simpleFoldClass(s[0], &buf)) |partner| {
-                    if (!root.matchesMode(partner, .none)) return false;
-                }
-            },
-            .nested => |n| {
-                if (!smallPositiveCaseInvariant(n, root)) return false;
-            },
-            .property => return false,
-        }
+    for (@import("unicode_casefold_data.zig").simpleFoldClass(member, &buf)) |partner| {
+        if (set.matchesMode(partner, .none) == set.negated) return false;
     }
     return true;
 }
@@ -123,12 +113,10 @@ pub fn caseInvariant(set: *const ClassSet) bool {
         .nested => |nested| if (!caseInvariant(nested)) return false,
         else => {},
     };
-    // Fast path for small positive sets (e.g. `\s`, `[0-9]`, `[a-z]`): check
-    // each member's equivalence class directly instead of scanning all ~1,400
-    // Unicode fold ranges.
-    if (countSmallPositiveCps(set, 64) != null) {
-        return smallPositiveCaseInvariant(set, set);
-    }
+    return caseInvariantByMembers(set) orelse caseInvariantByFolds(set);
+}
+
+fn caseInvariantByFolds(set: *const ClassSet) bool {
     const folds = @import("unicode_casefold_data.zig");
     for (folds.fold_ranges) |range| {
         var cp = range.start;
@@ -539,4 +527,48 @@ test "surrogate and ASCII ranges emit minimal sequences" {
     try testing.expectEqual(@as(usize, 1), ascii.len);
     try testing.expectEqual(@as(u8, 0x20), ascii[0].ranges[0].lo);
     try testing.expectEqual(@as(u8, 0x7E), ascii[0].ranges[0].hi);
+}
+
+test "case invariance of a class's members agrees with every fold" {
+    const Item = std.meta.Child(@FieldType(ClassSet, "items"));
+    const range = struct {
+        fn of(lo: u21, hi: u21) Item {
+            return .{ .range = .{ .lo = lo, .hi = hi } };
+        }
+    }.of;
+    var space: ClassSet = .{ .op = .union_, .items = &.{ range('\t', '\r'), range(' ', ' ') } };
+    var not_space = space;
+    not_space.negated = true;
+    var word: ClassSet = .{ .op = .union_, .items = &.{ range('0', '9'), range('A', 'Z'), range('_', '_'), range('a', 'z'), range(0x17f, 0x17f), range(0x212a, 0x212a) } };
+    const lists = [_][]const Item{
+        &.{range('>', '>')},
+        &.{ range('"', '"'), range('\'', '\'') },
+        &.{range('a', 'z')},
+        &.{ range('a', 'j'), range('A', 'J') },
+        &.{ range('a', 'z'), range('A', 'Z') },
+        &.{ range('k', 'k'), range('K', 'K') },
+        &.{ range('k', 'k'), range('K', 'K'), range(0x212a, 0x212a) },
+        &.{ range('s', 's'), range('S', 'S'), range(0x17f, 0x17f) },
+        &.{range(0x3c3, 0x3c3)},
+        &.{ range(0x3a3, 0x3a3), range(0x3c2, 0x3c3) },
+        &.{range(0x80, 0x10ffff)},
+        &.{ .{ .nested = &space }, .{ .nested = &not_space } },
+        &.{ .{ .nested = &space }, range('>', '>') },
+        &.{ .{ .nested = &word }, range('-', '-') },
+        &.{ .{ .nested = &not_space }, range('a', 'a') },
+        &.{ .{ .nested = &space }, range('a', 'a') },
+        &.{.{ .nested = &word }},
+        &.{},
+    };
+    var by_members: usize = 0;
+    for (lists) |items| for ([_]bool{ false, true }) |negated| for ([_]@FieldType(ClassSet, "op"){ .union_, .intersection, .difference }) |op| {
+        const set: ClassSet = .{ .op = op, .items = items, .negated = negated };
+        const expected = caseInvariantByFolds(&set);
+        if (caseInvariantByMembers(&set)) |actual| {
+            try std.testing.expectEqual(expected, actual);
+            by_members += 1;
+        }
+        try std.testing.expectEqual(compilable(&set) and expected, caseInvariant(&set));
+    };
+    try std.testing.expect(by_members > 2 * lists.len);
 }
